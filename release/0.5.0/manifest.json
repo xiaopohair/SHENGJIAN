@@ -1,0 +1,8 @@
+{
+    "version":  "0.5.0",
+    "file":  "apps/shengjian-desktop/src-tauri/target/release/bundle/nsis/shengjian_0.5.0_x64-setup.exe",
+    "sizeBytes":  11362934,
+    "sha256":  "CBC07699CF952EB359D05B43AFA6F69C58BF0ED0BE3D70A1CF679D434B3E2AEE",
+    "builtAtUtc":  "2026-11-12T06:12:32.8247471Z",
+    "signed":  false
+}

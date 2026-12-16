@@ -1,0 +1,11 @@
+{
+    "version":  "0.2.0",
+    "arch":  "x64",
+    "kind":  "portable-zip",
+    "file":  "apps/shengjian-desktop/src-tauri/target/release/portable/shengjian_0.2.0_x64-portable.zip",
+    "sizeBytes":  14483947,
+    "sha256":  "F418E626F3B2F100C9734380DE27B52C3565FFFEB76CCEF1665DB9FD61E6A58A",
+    "builtAtUtc":  "2026-11-09T03:54:03.9949075Z",
+    "webview2":  "system-evergreen",
+    "signed":  false
+}

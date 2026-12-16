@@ -1,0 +1,89 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "声键",
+  "version": "0.9.7",
+  "identifier": "app.shengjian.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm prepare:helper && pnpm prepare:config && pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "声键",
+        "width": 1280,
+        "height": 920,
+        "center": true,
+        "minWidth": 1200,
+        "minHeight": 880,
+        "decorations": false,
+        "shadow": true,
+        "visible": false,
+        "create": false,
+        "backgroundColor": "#0b0f14"
+      },
+      {
+        "label": "splash",
+        "url": "splashscreen.html",
+        "title": "声键",
+        "width": 420,
+        "height": 300,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "closable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "center": true,
+        "skipTaskbar": true,
+        "visible": true,
+        "focus": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420 https://api.github.com; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "windows/installer-hooks.nsh",
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "windows/installer-header.bmp",
+        "sidebarImage": "windows/installer-sidebar.bmp",
+        "uninstallerHeaderImage": "windows/installer-header.bmp",
+        "languages": ["English", "SimpChinese"]
+      }
+    },
+    "resources": [
+      "resources/config/app-presets.json",
+      "resources/config/voice-tool-presets.json",
+      "resources/config/button-profiles.json",
+      "resources/config/recommended-macros.json",
+      "resources/hid-host/shengjian-helper.exe",
+      "resources/hid-host/frida-gadget.dll",
+      "resources/hid-host/WinUHid.dll",
+      "resources/hid-host/winuhid-driver/*",
+      "resources/licenses/LICENSE",
+      "resources/licenses/LICENSE-OFL.txt",
+      "resources/licenses/ATTRIBUTION.md",
+      "resources/licenses/THIRD_PARTY_NOTICES.md",
+      "resources/licenses/COPYING.frida-gadget",
+      "resources/licenses/COPYING.winuhid"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

@@ -1,0 +1,5411 @@
+//! 预设应用动作（对齐 Mac `PresetApplication`）：按键映射可打开常用应用。
+//!
+//! 语义与 Mac 一致：**已运行 → 恢复窗口并前置；未运行 → 启动**。
+//! 只用公开 API：注册表 App Paths 探测安装、工具帮助进程快照找已运行
+//! 实例、窗口枚举前置、ShellExecuteW 启动（短命线程内做 COM 初始化，
+//! 避免引擎线程套间约束）。
+//!
+//! 预设表仅列出常见应用；未安装项在 UI 中不展示（Mac
+//! `installedBundleIdentifiers` 同款过滤）。
+
+use serde::{Deserialize, Serialize};
+
+/// UI 侧预设应用条目（`list_preset_apps` 返回）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetAppInfo {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+}
+
+/// 预设应用定义（`config/app-presets.json` 的只读视图，见 `shengjian_domain::app_catalog`）。
+///
+/// 名字保留给本模块内部使用：字段语义与旧常量表一致，但数据来自可编辑配置
+/// （安装包资源里的 `resources/config/app-presets.json`，缺失时用内嵌副本）。
+/// 配置顺序即「打开应用」展示顺序；旧版隐藏项（`hidden`）仍可解析启动。
+pub type PresetApp = shengjian_domain::app_catalog::AppPreset;
+
+/// 展开 `%VAR%` 形式的安装路径模板；任一变量缺失返回 None。
+fn expand_install_path(template: &str) -> Option<std::path::PathBuf> {
+    let mut expanded = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let end = after.find('%')?;
+        let name = &after[..end];
+        if name.is_empty() {
+            return None;
+        }
+        expanded.push_str(&std::env::var(name).ok()?);
+        rest = &after[end + 1..];
+    }
+    expanded.push_str(rest);
+    (!expanded.is_empty()).then(|| std::path::PathBuf::from(expanded))
+}
+
+/// 按 id 查预设（catalog 快照的 owned 副本；调用频率低，避免跨线程持有借用）。
+pub fn preset_app(id: &str) -> Option<PresetApp> {
+    shengjian_domain::app_catalog::preset(id)
+}
+
+/// 按键动作 target 对应的前台可执行文件名。
+///
+/// 打开应用后真实前台窗口可能要几百毫秒才就绪；键位方案需要先用这个
+/// 名字预备目标应用的覆盖层，避免下一次按键仍打到旧方案。
+pub fn target_executable_name(target: &str) -> Option<String> {
+    if let Some(app) = preset_app(target) {
+        return app.exe_names.first().map(|name| name.clone());
+    }
+    #[cfg(windows)]
+    if target.to_ascii_lowercase().ends_with(".lnk") {
+        if let Some(resolved) = resolve_lnk(target) {
+            return std::path::Path::new(&resolved.exe_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+        }
+    }
+    std::path::Path::new(target)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+/// 预设应用解析出的启动位置（候选路径或开始菜单快捷方式）。
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresetLaunchTarget {
+    exe_path: String,
+    arguments: Option<String>,
+    working_dir: Option<String>,
+    /// 诊断日志用来源：`install_path` | `start_menu_shortcut`。
+    source: &'static str,
+}
+
+/// 开始菜单快捷方式索引：文件名去 `.lnk` 后小写 → 完整路径。
+/// 覆盖自定义安装目录（App Paths/System32 探测不到的应用）。
+#[cfg(windows)]
+pub(crate) fn start_menu_shortcuts() -> Vec<(String, std::path::PathBuf)> {
+    let mut out = Vec::new();
+    for root in [
+        std::env::var_os("APPDATA").map(|value| {
+            std::path::PathBuf::from(value).join(r"Microsoft\Windows\Start Menu\Programs")
+        }),
+        std::env::var_os("ProgramData").map(|value| {
+            std::path::PathBuf::from(value).join(r"Microsoft\Windows\Start Menu\Programs")
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_start_menu_shortcuts(&root, &mut out);
+    }
+    out
+}
+
+/// 递归收集目录下的 `.lnk`（索引构建的独立步骤，便于用临时目录测试）。
+#[cfg(windows)]
+fn collect_start_menu_shortcuts(
+    dir: &std::path::Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_start_menu_shortcuts(&path, out);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.len() <= 4 || !name.to_ascii_lowercase().ends_with(".lnk") {
+            continue;
+        }
+        out.push((name[..name.len() - 4].to_lowercase(), path));
+    }
+}
+
+/// 解析预设应用启动位置：先按 `install_paths` 候选路径（存在即用），
+/// 再按开始菜单快捷方式（名称匹配 + 解析出的 exe 名与 `exe_names` 比对）。
+#[cfg(windows)]
+fn preset_launch_target(
+    app: &PresetApp,
+    shortcuts: &[(String, std::path::PathBuf)],
+) -> Option<PresetLaunchTarget> {
+    for template in &app.install_paths {
+        let Some(path) = expand_install_path(template) else {
+            continue;
+        };
+        if path.is_file() {
+            return Some(PresetLaunchTarget {
+                exe_path: path.to_string_lossy().into_owned(),
+                arguments: None,
+                working_dir: None,
+                source: "install_path",
+            });
+        }
+    }
+    if app.shortcut_names.is_empty() {
+        return None;
+    }
+    let wanted: Vec<String> = app
+        .shortcut_names
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let exe_names: Vec<String> = app
+        .exe_names
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    for (stem, path) in shortcuts {
+        if !wanted.iter().any(|name| name == stem) {
+            continue;
+        }
+        let Some(resolved) = resolve_lnk(&path.to_string_lossy()) else {
+            continue;
+        };
+        if resolved.exe_path.is_empty() {
+            continue;
+        }
+        let exe_name = std::path::Path::new(&resolved.exe_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !exe_names.iter().any(|name| *name == exe_name) {
+            continue;
+        }
+        return Some(PresetLaunchTarget {
+            exe_path: resolved.exe_path,
+            arguments: (!resolved.arguments.is_empty()).then_some(resolved.arguments),
+            working_dir: (!resolved.working_dir.is_empty()).then_some(resolved.working_dir),
+            source: "start_menu_shortcut",
+        });
+    }
+    None
+}
+
+/// 启动前解析预设应用的启动位置（自带开始菜单索引）。
+#[cfg(windows)]
+fn resolve_preset_launch_target(app: &PresetApp) -> Option<PresetLaunchTarget> {
+    preset_launch_target(app, &start_menu_shortcuts())
+}
+
+/// 预设应用的可执行文件路径（图标提取等只读场景复用同一解析口径）。
+///
+/// 顺序与启动链路一致：候选安装路径 → 开始菜单快捷方式 → App Paths/System32/PATH。
+/// 只读、不启动任何进程。
+#[cfg(windows)]
+pub(crate) fn preset_executable_path(
+    app: &PresetApp,
+    shortcuts: &[(String, std::path::PathBuf)],
+) -> Option<String> {
+    preset_launch_target(app, shortcuts)
+        .map(|target| target.exe_path)
+        .or_else(|| {
+            app.exe_names
+                .iter()
+                .find_map(|exe| resolve_bare_executable(exe))
+                .map(|path| path.to_string_lossy().into_owned())
+        })
+}
+
+/// 预设应用安装判定（探测与「应用身份」描述共用同一份口径）。
+///
+/// 任一命中即视为已安装：遥控器自身 / System32 或 App Paths 直存 / 候选安装
+/// 路径 / 开始菜单快捷方式 / 已登记的 AppsFolder AUMID。
+#[cfg(windows)]
+fn preset_installed(app: &PresetApp, shortcuts: &[(String, std::path::PathBuf)]) -> bool {
+    app.always_installed
+        || app.exe_names.iter().any(|exe| exe_resolvable(exe))
+        || preset_launch_target(app, shortcuts).is_some()
+        || preset_aumid(&app.id)
+            .is_some_and(|aumid| crate::registered_apps::registered_target_is_installed(&aumid))
+}
+
+/// 探测预设应用安装状态（System32 直存 / App Paths 注册表 / `install_paths`
+/// 候选路径 / 开始菜单快捷方式，任一命中）。
+/// 遥控器自身恒为已安装（映射运行时它必然在运行）。
+#[cfg(windows)]
+pub fn probe_preset_apps() -> Vec<PresetAppInfo> {
+    let started = std::time::Instant::now();
+    // 开始菜单索引只扫一次，供全部条目复用（每页加载调用一次，不能按条目重复遍历）。
+    let shortcuts = start_menu_shortcuts();
+    let apps: Vec<PresetAppInfo> = shengjian_domain::app_catalog::visible_apps()
+        .into_iter()
+        .map(|app| PresetAppInfo {
+            installed: preset_installed(&app, &shortcuts),
+            id: app.id,
+            name: app.name,
+        })
+        .collect();
+    crate::ble::gatt_note(format!(
+        "app_launcher action=probe_preset_apps phase=completed total={} installed={} elapsed_ms={}",
+        apps.len(),
+        apps.iter().filter(|app| app.installed).count(),
+        started.elapsed().as_millis()
+    ));
+    apps
+}
+
+#[cfg(not(windows))]
+pub fn probe_preset_apps() -> Vec<PresetAppInfo> {
+    Vec::new()
+}
+
+/// 预设应用在聚焦快捷键之后仍需点击的控件（96 DPI 下的窗口内偏移）。
+///
+/// 由配置的 `focus.click` 提供（网易云音乐的 `Ctrl+F` 只负责打开搜索页，不会把
+/// 键盘焦点放进搜索框，2026-10-23 现场实测：随后输入的字符不会进入搜索框）；
+/// 未配置点击点的应用返回 None。
+fn preset_focus_click_design(target: &str) -> Option<(f64, f64)> {
+    shengjian_domain::app_catalog::focus(target)
+        .click
+        .map(|point| (point.x, point.y))
+}
+
+/// 预设应用聚焦后的点击点（物理屏幕像素）。
+#[cfg(windows)]
+pub(crate) fn preset_focus_click_point(target: &str) -> Option<(i32, i32)> {
+    let (design_x, design_y) = preset_focus_click_design(target)?;
+    let hwnd = target_window_visibility(target)?.largest_visible?;
+    let (wx, wy, _, _) = win_impl::window_rect_physical(hwnd)?;
+    let window = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) };
+    if dpi == 0 {
+        return None;
+    }
+    let scale = f64::from(dpi) / 96.0;
+    Some((
+        (wx + design_x * scale).round() as i32,
+        (wy + design_y * scale).round() as i32,
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn preset_focus_click_point(_target: &str) -> Option<(i32, i32)> {
+    None
+}
+
+/// 自定义应用选择结果（`pick_custom_app` 命令返回）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAppPick {
+    /// 展示名（文件名去扩展名）。
+    pub name: String,
+    /// 完整路径（.exe/.lnk）。作为 `OpenApp.target` 持久化。
+    pub path: String,
+}
+
+/// 预设应用的**打包应用（UWP/MSIX）AUMID**（配置里的 `aumid` 字段）。
+///
+/// 为什么需要它（2026-10-15 现场）：这类应用的窗口**不属于自己的进程**
+/// （或按 exe 名匹配不到），按进程/映像名枚举窗口永远看不到；只有按 AUMID
+/// 才能看见。而"看不见窗口"会连带两个错误行为：
+/// ①「打开应用」误判未运行 → 再次启动 → 每次执行都新开一个窗口
+///   （计算器实测：calc.exe 与 `shell:AppsFolder\…` 激活都会新开实例）；
+/// ② 就绪判据等不到窗口 → 步骤报"结果不可确认"且耗满超时。
+///
+/// 只有本机实测确认的条目才在配置里登记；未登记的应用维持原有（按进程/映像名）路径。
+pub fn preset_aumid(id: &str) -> Option<String> {
+    shengjian_domain::app_catalog::aumid(id)
+}
+
+/// 当前前台进程的 AppsFolder AUMID（打包应用才有）。
+///
+/// 键位方案可能用 `shell:AppsFolder\...` 关联 WPS 这类打包应用；只比较
+/// 可执行文件名会漏掉它们。
+#[cfg(windows)]
+pub fn foreground_app_user_model_id() -> Option<String> {
+    let pid = crate::focus_windows::foreground_process_id()?;
+    process_app_user_model_id(pid)
+}
+
+#[cfg(not(windows))]
+pub fn foreground_app_user_model_id() -> Option<String> {
+    None
+}
+
+/// 当前前台窗口的窗口类名（WPS 等桌面进程没有 AUMID，只能按窗口类识别）。
+#[cfg(windows)]
+pub fn foreground_window_class() -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 512];
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_class() -> Option<String> {
+    None
+}
+
+/// 当前前台窗口标题。WPS 的普通演示文稿窗口与文字窗口共用 `OpusApp`
+/// 顶层类，但标题保留 `.pptx` / 「演示」等模块特征，作为窗口树判断的补充。
+#[cfg(windows)]
+pub fn foreground_window_title() -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindowTextW, GA_ROOT,
+    };
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.0.is_null() { hwnd } else { root };
+    let mut buffer = [0u16; 1024];
+    let length = unsafe { GetWindowTextW(target, &mut buffer) };
+    (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_title() -> Option<String> {
+    None
+}
+
+/// 当前前台窗口及其全部后代窗口中，是否存在指定类名前缀的窗口。
+///
+/// WPS 演示打开已有 `.pptx` 时，顶层窗口类为 `OpusApp`，与 WPS 文字相同；
+/// 但演示窗口内部有 `PPTFrameClass` 子窗口，文字窗口内部是 `_WwB`/`_WwG`。
+/// 只比较顶层类名会把两者混为一谈，因此需要检查窗口树。
+#[cfg(windows)]
+pub fn foreground_window_has_descendant_class(prefix: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindow, GW_CHILD, GW_HWNDNEXT,
+    };
+
+    fn class_name(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
+        let mut buffer = [0u16; 512];
+        let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+        (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+
+    fn contains(hwnd: windows::Win32::Foundation::HWND, prefix: &str) -> bool {
+        if class_name(hwnd).is_some_and(|class| {
+            class
+                .to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        }) {
+            return true;
+        }
+        let mut child = unsafe { GetWindow(hwnd, GW_CHILD) }.unwrap_or_default();
+        while !child.0.is_null() {
+            if contains(child, prefix) {
+                return true;
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) }.unwrap_or_default();
+        }
+        false
+    }
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    !hwnd.0.is_null() && contains(hwnd, prefix)
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_has_descendant_class(_prefix: &str) -> bool {
+    false
+}
+
+/// 可由 ShellExecuteW 启动的常见可执行/脚本扩展名。
+/// 与前端选择程序对话框的过滤列表保持一致（`apps/.../lib/runnable.ts`）。
+const RUNNABLE_EXTENSIONS: [&str; 11] = [
+    "exe", "lnk", "bat", "cmd", "com", "scr", "msi", "ps1", "vbs", "js", "url",
+];
+
+/// 判断 OpenApp 目标是否为自定义路径（非预设 id）。
+///
+/// 除了 .exe / .lnk，也接受可由 ShellExecuteW 启动的常见可执行/脚本类型。
+fn is_custom_path_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    (lower.contains('\\') || lower.contains('/'))
+        && std::path::Path::new(&lower)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| RUNNABLE_EXTENSIONS.contains(&extension))
+}
+
+/// 裸可执行文件名（不含路径分隔符），例如 `notepad.exe`。
+pub(crate) fn is_bare_executable_name(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    !lower.contains('\\')
+        && !lower.contains('/')
+        && std::path::Path::new(&lower)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| RUNNABLE_EXTENSIONS.contains(&extension))
+}
+
+/// 把裸文件名解析成绝对路径：App Paths → PATH → 常见安装目录 → 开始菜单快捷方式。
+///
+/// 宏里的「打开应用」允许直接写可执行文件名（用户从文件选择器拿到的是名字），
+/// 只对这个名字做 ShellExecuteW 会因为不在 PATH 而失败，所以先尽力定位真实路径。
+#[cfg(windows)]
+pub(crate) fn resolve_bare_executable(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(path) = app_paths_exe_path(name) {
+        return Some(path);
+    }
+    if let Some(path) = search_path_dirs(name) {
+        return Some(path);
+    }
+    // 开始菜单索引的 key 是「小写、去掉扩展名」的快捷方式名。
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".lnk"))
+        .unwrap_or(&lower);
+    for shortcut in start_menu_shortcuts() {
+        if shortcut.0 != stem {
+            continue;
+        }
+        if let Some(resolved) = resolve_lnk(&shortcut.1.to_string_lossy()) {
+            if !resolved.exe_path.is_empty() {
+                return Some(std::path::PathBuf::from(resolved.exe_path));
+            }
+        }
+    }
+    None
+}
+
+/// 读取 `App Paths` 注册表项里的可执行文件完整路径。
+#[cfg(windows)]
+fn app_paths_exe_path(exe: &str) -> Option<std::path::PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_VALUE_TYPE,
+    };
+
+    let subkey: String = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+    let wide: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut key = HKEY::default();
+        let opened =
+            unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), None, KEY_READ, &mut key) };
+        if opened.is_err() {
+            continue;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut size = (buffer.len() * 2) as u32;
+        let mut kind = REG_VALUE_TYPE::default();
+        let value_name: Vec<u16> = "".encode_utf16().chain(Some(0)).collect();
+        let queried = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buffer.as_mut_ptr() as *mut u8),
+                Some(&mut size),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if queried.is_err() {
+            continue;
+        }
+        let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+        let text = String::from_utf16_lossy(&buffer[..end]);
+        let trimmed = text.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    None
+}
+
+/// 在 `PATH` 目录里找同名可执行文件。
+#[cfg(windows)]
+fn search_path_dirs(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 宿主注册的"同步自身窗口可见性缓存"回调（Tauri 层在启动时注入一次）。
+///
+/// 为什么必须有它：为修"托盘里的窗口唤不回"，`show_and_force_foreground` 会用
+/// Win32 `ShowWindow(SW_SHOW)` 显示**本进程**的主窗口（同步生效，紧随其后的
+/// `SetForegroundWindow` 才有意义）。但 Win32 直接改可见性绕过了 tao 的
+/// `WindowFlags::VISIBLE` 缓存——tao 的 `set_window_flags` 只应用新旧 flag 的
+/// **差异**。于是缓存停在 `false`，之后 `window.hide()`（点 X 关到托盘）的
+/// `set_visible(false)` 被判为"无变化"而整个跳过，**窗口再也关不进托盘**
+/// （2026-09-16 真机实测：连续 13 次 `window_close hide_result=Ok(())` 仍不隐藏）。
+///
+/// 宿主的这个回调只需 `window.show()`：tao 会把缓存置回 `true`（窗口已可见时
+/// 判为无差异、无副作用），缓存与真实状态重新一致，`hide()` 恢复正常。
+/// 隐藏与显示走同一事件队列，FIFO 顺序天然保证"同步在前、hide 在后"。
+/// 外部应用的窗口不归本进程的 tao 管，无需同步。
+static SELF_SHOW_SYNC: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// 注册自身窗口可见性缓存同步回调（宿主在启动时调用一次）。
+pub fn set_self_show_sync(sync: impl Fn() + Send + Sync + 'static) {
+    let _ = SELF_SHOW_SYNC.set(Box::new(sync));
+}
+
+/// 激活已运行的应用窗口；未运行则启动。支持预设 id 与自定义路径。
+/// 自定义 .exe：按文件名探测已运行实例后直接启动；
+/// 自定义 .lnk：先解析快捷方式（目标 exe/参数/工作目录），按解析结果
+/// 激活或直接启动——不经 shell 的 .lnk 异步链路（短命线程退出会中止
+/// 该链路，2026-09-06 实证：ShellExecuteW 对 .lnk 返回成功但应用未启动）；
+/// 解析失败退回原路径 ShellExecuteW。
+#[cfg(windows)]
+pub fn activate_or_launch(id: &str) -> Result<(), String> {
+    if crate::registered_apps::is_registered_target(id) {
+        return crate::registered_apps::launch_registered_app(id);
+    }
+    if let Some(app) = preset_app(id) {
+        if app.self_app {
+            // 自身：恒已运行；激活失败（窗口隐藏等）时用自身 exe 路径重启拉起。
+            let activation = activate_running(&app.exe_names);
+            // `activate_running` 对隐藏的自身窗口用 Win32 `ShowWindow` 显示它
+            // （同步生效，其后抢前台才有意义），这会让 tao 的
+            // `WindowFlags::VISIBLE` 缓存停在 false。只要找到窗口就必须同步，
+            // 即使 Windows 最终拒绝前台切换；否则窗口已显示但随后点 X 时
+            // `window.hide()` 仍会因"无差异"被跳过（2026-09-16 实测）。
+            if !matches!(activation, RunningActivation::NotFound) {
+                if let Some(sync) = SELF_SHOW_SYNC.get() {
+                    sync();
+                    crate::ble::gatt_note(
+                        "app_launcher self_show_sync via=host_callback terminal_result=passed"
+                            .to_owned(),
+                    );
+                }
+            }
+            match activation {
+                RunningActivation::Activated(_) => return Ok(()),
+                RunningActivation::ForegroundDenied => {
+                    return Err("Windows 拒绝将遥控器窗口切换到前台".to_owned());
+                }
+                RunningActivation::NotFound => {}
+            }
+            let exe =
+                std::env::current_exe().map_err(|error| format!("获取自身路径失败：{error}"))?;
+            return launch_explicit(&exe.to_string_lossy(), None, None, true);
+        }
+        let visibility = window_visibility(WindowSelector::ExecutableNames(&app.exe_names));
+        // 打包应用（登记了 AUMID）：窗口按映像名常常看不到，只有 AUMID 口径可见。
+        // 已经开着 → **只前置，绝不重新启动**——这类应用每次启动都会新开一个实例
+        // （2026-10-15 现场：多次执行打开多个计算器窗口）。
+        if let Some(aumid) = preset_aumid(&app.id) {
+            let merged =
+                visibility.merge(window_visibility(WindowSelector::AppUserModelId(&aumid)));
+            if let Some(hwnd) = merged.largest_visible {
+                let activated = unsafe { win_impl::activate_known_window(hwnd) };
+                crate::ble::gatt_note(format!(
+                    "app_launcher action=activate_or_launch preset={} phase=aumid_activate_existing terminal_result={}",
+                    app.id,
+                    if activated { "passed" } else { "failed" }
+                ));
+                if activated {
+                    return Ok(());
+                }
+                return Err("Windows 拒绝将目标应用切换到前台".to_owned());
+            }
+        }
+        match running_window_disposition(
+            visibility.visible,
+            visibility.visible_max_area,
+            visibility.hidden,
+            visibility.hidden_max_area,
+        ) {
+            RunningWindowDisposition::ActivateVisible => match activate_running(&app.exe_names) {
+                RunningActivation::Activated(_) => return Ok(()),
+                RunningActivation::ForegroundDenied => {
+                    return Err("Windows 拒绝将目标应用切换到前台".to_owned());
+                }
+                RunningActivation::NotFound => {}
+            },
+            RunningWindowDisposition::DelegateToApp => {
+                // 应用已运行，但窗口收在托盘里（应用的"关闭到托盘"选项）。**先走应用自己的托盘图标**
+                // ——这是用户平时"把应用叫回来"的方式，窗口由应用自己恢复，状态一致、可交互
+                // （2026-10-03 真机：直接 ShowWindow 出来的窗口点不动）。
+                // 托盘触发失败时，按应用入口重新拉起（`relaunch_when_hidden == false`
+                // 的应用除外，见下）。
+                let mut names: Vec<&str> = app.shortcut_names.iter().map(String::as_str).collect();
+                names.extend(app.exe_names.iter().map(|name| {
+                    name.strip_suffix(".exe")
+                        .or_else(|| name.strip_suffix(".EXE"))
+                        .unwrap_or(name.as_str())
+                }));
+                let tray = crate::tray_icons::invoke_tray_icon(&names);
+                let tray_visible = tray.submitted
+                    && match visibility.largest_hidden {
+                        Some(hwnd) => readback_with_recheck(
+                            || {
+                                unsafe {
+                                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                                        windows::Win32::Foundation::HWND(
+                                            hwnd as *mut core::ffi::c_void,
+                                        ),
+                                    )
+                                }
+                                .as_bool()
+                            },
+                            || std::thread::sleep(RELAUNCH_VISIBLE_WAIT),
+                            RELAUNCH_VISIBLE_CHECKS,
+                        ),
+                        None => false,
+                    };
+                crate::ble::gatt_note(format!(
+                    "app_launcher action=activate_or_launch preset={} phase=tray_icon matched={} submitted={} method={} terminal_result={}",
+                    app.id,
+                    tray.matched,
+                    tray.submitted,
+                    tray.method,
+                    if tray_visible { "passed" } else { "failed" },
+                ));
+                if tray_visible {
+                    // 托盘回调只保证窗口可见，不保证它成为前台；方案按前台应用匹配，
+                    // 不补置前时用户下一次按键仍走默认方案（2026-10-28 真机）。
+                    let focused = match visibility.largest_hidden {
+                        Some(hwnd) => unsafe { win_impl::activate_known_window(hwnd) },
+                        None => matches!(
+                            activate_running(&app.exe_names),
+                            RunningActivation::Activated(_)
+                        ),
+                    } || wait_for_target_foreground(
+                        &app.id,
+                        std::time::Duration::from_millis(400),
+                    );
+                    crate::ble::gatt_note(format!(
+                        "app_launcher action=activate_or_launch preset={} phase=tray_foreground terminal_result={}",
+                        app.id,
+                        if focused { "passed" } else { "failed" }
+                    ));
+                    return Ok(());
+                }
+                // 应用已运行，但窗口收在托盘里（应用的"关闭到托盘"选项）。不要直接把隐藏窗口
+                // 摆出来：应用内部仍认为自己是隐藏的，客户端区点击不进入应用
+                // （2026-10-03 真机"打开后点不动"）。改为按应用自己的入口重新拉起——
+                // 单实例应用会自己把已有窗口正确显示出来，与开始菜单/桌面快捷方式一致。
+                //
+                // 例外（`relaunch_when_hidden == false`）：有的应用重新拉起**不会**恢复
+                // 主窗口，只会新起第二个实例并弹出 295×387 的登录/入口小窗——用户看到的
+                // 就是"又打开一个登录界面"（2026-10-03、2026-10-18 真机实证）→ 跳过该步，
+                // 直接进入定点显示回落。
+                let known_hidden = visibility.largest_hidden;
+                if app.relaunch_when_hidden {
+                    crate::ble::gatt_note(format!(
+                        "app_launcher action=activate_or_launch preset={} phase=relaunch_entry reason=window_hidden_by_app visible=0 hidden={}",
+                        app.id,
+                        visibility.hidden
+                    ));
+                    let relaunched = if let Some(target) = resolve_preset_launch_target(&app) {
+                        crate::ble::gatt_note(format!(
+                            "app_launcher action=activate_or_launch preset={} phase=launch_target source={} arguments_present={} working_dir_present={}",
+                            app.id,
+                            target.source,
+                            target.arguments.is_some(),
+                            target.working_dir.is_some()
+                        ));
+                        launch_explicit(
+                            &target.exe_path,
+                            target.arguments.as_deref(),
+                            target.working_dir.as_deref(),
+                            true,
+                        )
+                        .is_ok()
+                    } else if let Some(aumid) = preset_aumid(&app.id) {
+                        let target =
+                            format!("{}{aumid}", crate::registered_apps::REGISTERED_PREFIX);
+                        crate::registered_apps::launch_registered_app(&target).is_ok()
+                    } else {
+                        launch_new(&app.exe_names).is_ok()
+                    };
+                    // 有界等待：必须观察到**原先那个隐藏窗口**自己变可见才算成功。
+                    // 只数"有没有可见窗口"会被应用一闪而过的登录/提示窗口骗过（实测假阳性）。
+                    let became_visible = readback_with_recheck(
+                        || match known_hidden {
+                            Some(hwnd) => unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                                    windows::Win32::Foundation::HWND(
+                                        hwnd as *mut core::ffi::c_void,
+                                    ),
+                                )
+                            }
+                            .as_bool(),
+                            None => {
+                                window_visibility(WindowSelector::ExecutableNames(&app.exe_names))
+                                    .visible
+                                    > 0
+                            }
+                        },
+                        || std::thread::sleep(RELAUNCH_VISIBLE_WAIT),
+                        RELAUNCH_VISIBLE_CHECKS,
+                    );
+                    crate::ble::gatt_note(format!(
+                        "app_launcher action=activate_or_launch preset={} phase=relaunch_entry terminal_result={} reason={} submitted={relaunched} known_hidden={}",
+                        app.id,
+                        if became_visible { "passed" } else { "failed" },
+                        if became_visible { "app_shown_known_window" } else { "app_window_not_observed" },
+                        known_hidden.is_some(),
+                    ));
+                    if became_visible {
+                        // 同上：窗口被应用自己显示出来 ≠ 已成为前台。网易云音乐收进托盘后
+                        // 没有托盘图标可点，只能走重新拉起；这里不置前则首按落回默认方案。
+                        let focused = match known_hidden {
+                            Some(hwnd) => unsafe { win_impl::activate_known_window(hwnd) },
+                            None => matches!(
+                                activate_running(&app.exe_names),
+                                RunningActivation::Activated(_)
+                            ),
+                        } || wait_for_target_foreground(
+                            &app.id,
+                            std::time::Duration::from_millis(400),
+                        );
+                        crate::ble::gatt_note(format!(
+                            "app_launcher action=activate_or_launch preset={} phase=relaunch_foreground terminal_result={}",
+                            app.id,
+                            if focused { "passed" } else { "failed" }
+                        ));
+                        return Ok(());
+                    }
+                } else {
+                    crate::ble::gatt_note(format!(
+                        "app_launcher action=activate_or_launch preset={} phase=relaunch_skipped reason=relaunch_pops_login_window visible=0 hidden={}",
+                        app.id,
+                        visibility.hidden
+                    ));
+                }
+                // 回落：**定点**显示我们已知的那个隐藏主窗口（面积最大的隐藏候选）。
+                // 不能重新枚举再挑"第一个可见窗口"——应用被重新拉起后往往先弹一个
+                // 登录/入口小窗口（2026-10-03 实测：295×387 的登录小窗
+                // 正好会抢走回落目标，用户看到的就是那个小窗口）。
+                if let Some(hwnd) = known_hidden {
+                    // 记下被显示窗口的类名与尺寸（只读、不含标题）：下一次用户日志才能断言
+                    // "显示的是主窗口还是登录/入口小窗"（2026-10-03 Bug 记录的遗留问题）。
+                    let (class_name, size) = unsafe { win_impl::window_identity(hwnd) };
+                    let activated = unsafe { win_impl::activate_known_window(hwnd) };
+                    crate::ble::gatt_note(format!(
+                        "app_launcher action=activate_or_launch preset={} phase=relaunch_fallback target=largest_hidden_window class={} size={} terminal_result={}",
+                        app.id,
+                        class_name,
+                        size.map(|(width, height)| format!("{width}x{height}"))
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        if activated { "passed" } else { "failed" },
+                    ));
+                    if activated {
+                        return Ok(());
+                    }
+                }
+                // 最后兜底：仍按旧的"枚举 + 显示隐藏候选"路径（最坏等于修复前行为）。
+                match activate_running(&app.exe_names) {
+                    RunningActivation::Activated(_) => return Ok(()),
+                    RunningActivation::ForegroundDenied => {
+                        return Err("Windows 拒绝将目标应用切换到前台".to_owned());
+                    }
+                    RunningActivation::NotFound => {}
+                }
+            }
+            RunningWindowDisposition::StartFresh => {}
+        }
+        if let Some(target) = resolve_preset_launch_target(&app) {
+            // 候选路径/开始菜单解析出的完整路径：自定义安装目录的应用
+            // （Vokie、DimAgent、Hermes 等）ShellExecuteW 只拿文件名会找不到。
+            // 日志只记来源与副产品可用性，不落任何个人路径。
+            crate::ble::gatt_note(format!(
+                "app_launcher action=activate_or_launch preset={} phase=launch_target source={} arguments_present={} working_dir_present={}",
+                app.id,
+                target.source,
+                target.arguments.is_some(),
+                target.working_dir.is_some()
+            ));
+            let launched = launch_explicit(
+                &target.exe_path,
+                target.arguments.as_deref(),
+                target.working_dir.as_deref(),
+                true,
+            );
+            launched?;
+            return foreground_after_launch(&app);
+        }
+        // Microsoft Store 包（如 ChatGPT）没有可执行路径/开始菜单 .lnk：
+        // 用 AppsFolder 的 AUMID 启动，而不是对 WindowsApps 里的 exe 名做 ShellExecute。
+        if let Some(aumid) = preset_aumid(&app.id) {
+            let target = format!("{}{aumid}", crate::registered_apps::REGISTERED_PREFIX);
+            crate::ble::gatt_note(format!(
+                "app_launcher action=activate_or_launch preset={} phase=launch_aumid",
+                app.id
+            ));
+            return crate::registered_apps::launch_registered_app(&target);
+        }
+        launch_new(&app.exe_names)?;
+        return foreground_after_launch(&app);
+    }
+    if is_custom_path_target(id) {
+        let path = std::path::Path::new(id);
+        if !path.exists() {
+            return Err(format!("应用不存在：{id}"));
+        }
+        if id.to_ascii_lowercase().ends_with(".exe") {
+            let exe_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match activate_running(std::slice::from_ref(&exe_name)) {
+                RunningActivation::Activated(_) => return Ok(()),
+                RunningActivation::ForegroundDenied => {
+                    return Err("Windows 拒绝将目标应用切换到前台".to_owned());
+                }
+                RunningActivation::NotFound => {}
+            }
+            return launch_explicit(id, None, None, true);
+        }
+        if let Some(resolved) = resolve_lnk(id) {
+            if !resolved.exe_path.is_empty() {
+                let exe_name = std::path::Path::new(&resolved.exe_path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                match activate_running(std::slice::from_ref(&exe_name)) {
+                    RunningActivation::Activated(_) => return Ok(()),
+                    RunningActivation::ForegroundDenied => {
+                        return Err("Windows 拒绝将目标应用切换到前台".to_owned());
+                    }
+                    RunningActivation::NotFound => {}
+                }
+                let arguments =
+                    (!resolved.arguments.is_empty()).then_some(resolved.arguments.clone());
+                let dir =
+                    (!resolved.working_dir.is_empty()).then_some(resolved.working_dir.clone());
+                return launch_explicit(
+                    &resolved.exe_path,
+                    arguments.as_deref(),
+                    dir.as_deref(),
+                    true,
+                );
+            }
+        }
+        return launch_path(id);
+    }
+    // 裸可执行文件名（如 notepad.exe）：宏允许直接写名字，先定位真实路径再启动。
+    if is_bare_executable_name(id) {
+        if let Some(path) = resolve_bare_executable(id) {
+            crate::ble::gatt_note(
+                "app_launcher action=activate_or_launch phase=resolved_bare_executable terminal_result=passed"
+                    .to_owned(),
+            );
+            let exe_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match activate_running(std::slice::from_ref(&exe_name)) {
+                RunningActivation::Activated(_) => return Ok(()),
+                RunningActivation::ForegroundDenied => {
+                    return Err("Windows 拒绝将目标应用切换到前台".to_owned());
+                }
+                RunningActivation::NotFound => {}
+            }
+            return launch_explicit(&path.to_string_lossy(), None, None, true);
+        }
+        // 名字解析不到路径时仍然尝试一次 ShellExecuteW：它在 PATH 有命中时会成功。
+        return launch_path(id);
+    }
+    Err(format!("未知预设应用：{id}"))
+}
+
+/// 快捷方式解析结果（.lnk → 目标 exe/参数/工作目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedShortcut {
+    exe_path: String,
+    arguments: String,
+    working_dir: String,
+}
+
+/// 解析 .lnk 快捷方式（STA COM 线程内 IShellLinkW + IPersistFile）。
+#[cfg(windows)]
+fn resolve_lnk(lnk_path: &str) -> Option<ResolvedShortcut> {
+    let path = lnk_path.to_owned();
+    let handle = std::thread::Builder::new()
+        .name("shengjian-resolve-lnk".to_owned())
+        .spawn(move || {
+            use windows::core::{Interface, PCWSTR};
+            use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                COINIT_APARTMENTTHREADED,
+            };
+            use windows::Win32::System::Com::{IPersistFile, STGM_READ};
+            use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+            unsafe {
+                if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                    return None;
+                }
+            }
+            let result = (|| unsafe {
+                let shell_link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+                let persist: IPersistFile = shell_link.cast().ok()?;
+                let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+                persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+                let mut file_buf = [0u16; 1040];
+                let mut find_data = WIN32_FIND_DATAW::default();
+                shell_link.GetPath(&mut file_buf, &mut find_data, 0).ok()?;
+                let mut args_buf = [0u16; 1040];
+                shell_link.GetArguments(&mut args_buf).ok()?;
+                let mut dir_buf = [0u16; 1040];
+                shell_link.GetWorkingDirectory(&mut dir_buf).ok()?;
+                let take = |buf: &[u16]| -> String {
+                    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                    String::from_utf16_lossy(&buf[..len])
+                };
+                Some(ResolvedShortcut {
+                    exe_path: take(&file_buf),
+                    arguments: take(&args_buf),
+                    working_dir: take(&dir_buf),
+                })
+            })();
+            unsafe {
+                CoUninitialize();
+            }
+            result
+        })
+        .ok()?;
+    handle.join().ok().flatten()
+}
+
+/// 解析 `.lnk` 得到目标 exe 绝对路径（图标提取等只读场景；失败返回 None）。
+#[cfg(windows)]
+pub(crate) fn shortcut_executable_path(lnk_path: &str) -> Option<String> {
+    resolve_lnk(lnk_path)
+        .map(|shortcut| shortcut.exe_path)
+        .filter(|path| !path.trim().is_empty())
+}
+
+#[cfg(not(windows))]
+pub fn activate_or_launch(_id: &str) -> Result<(), String> {
+    Err("打开应用仅在 Windows 上可用".to_owned())
+}
+
+#[cfg(windows)]
+fn exe_resolvable(exe: &str) -> bool {
+    if system32_path(exe).exists() {
+        return true;
+    }
+    app_paths_key_exists(exe)
+}
+
+#[cfg(windows)]
+fn system32_path(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe)
+}
+
+#[cfg(windows)]
+fn app_paths_key_exists(exe: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    let subkey: String = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+    let wide: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut key = HKEY::default();
+        let opened =
+            unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), None, KEY_READ, &mut key) };
+        if opened.is_ok() {
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningActivation {
+    NotFound,
+    Activated(ForegroundActivationOutcome),
+    ForegroundDenied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForegroundAttempt {
+    set_foreground_ok: bool,
+    target_is_foreground: bool,
+    alt_unlock_submitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForegroundActivationOutcome {
+    activated: bool,
+    attempt_count: u8,
+    alt_unlock_submitted: bool,
+    last_set_foreground_ok: bool,
+}
+
+/// 已运行应用的窗口处置（纯逻辑，便于单测）。
+///
+/// 2026-10-03 真机：把收在托盘里的窗口直接 `ShowWindow` 出来，操作系统层面窗口可见、
+/// 前台读回也通过，但**应用内部仍认为窗口是隐藏的**，客户端区点击不进入应用——
+/// WorkBuddy 等应用「打开后点不动，双击标题栏才活」。因此只有"已经有可见窗口"时才
+/// 直接激活；只有隐藏窗口时交给应用自己的打开路径（预设先走托盘图标，失败后按
+/// `relaunch_when_hidden` 决定是否重新拉起，注册应用走激活契约），与开始菜单、
+/// 桌面快捷方式、任务栏的打开方式一致。
+///
+/// 比面积的原因（同日追加实测）：主窗口收在托盘、而应用还留着登录/入口小窗口时，
+/// 只看"有没有可见窗口"会把那个小窗口当目标（点出来的是它，不是用户要的主窗口）。
+/// 因此只要**隐藏的最大窗口比可见的最大窗口更大**，就按"主窗口隐藏"处理。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningWindowDisposition {
+    /// 已有可见主窗口：显示/还原并强制置前。
+    ActivateVisible,
+    /// 主窗口隐藏（哪怕还有小窗口可见）：交给应用自己打开，不直接 ShowWindow。
+    DelegateToApp,
+    /// 没有窗口：按未运行处理，走启动路径。
+    StartFresh,
+}
+
+#[cfg(windows)]
+fn running_window_disposition(
+    visible_windows: usize,
+    visible_max_area: i64,
+    hidden_windows: usize,
+    hidden_max_area: i64,
+) -> RunningWindowDisposition {
+    if hidden_windows > 0 && hidden_max_area > visible_max_area {
+        RunningWindowDisposition::DelegateToApp
+    } else if visible_windows > 0 {
+        RunningWindowDisposition::ActivateVisible
+    } else if hidden_windows > 0 {
+        RunningWindowDisposition::DelegateToApp
+    } else {
+        RunningWindowDisposition::StartFresh
+    }
+}
+
+/// 第一次按常规公开 API 激活；若 Windows 只闪任务栏、前台读回仍不是目标进程，
+/// 再用一次成对 Alt 边沿解除 foreground lock 后重试。API 布尔值只作诊断，
+/// 最终成功判据必须是 `GetForegroundWindow` 读回属于目标进程。
+fn drive_foreground_activation(
+    mut attempt: impl FnMut(bool) -> ForegroundAttempt,
+) -> ForegroundActivationOutcome {
+    let first = attempt(false);
+    if first.target_is_foreground {
+        return ForegroundActivationOutcome {
+            activated: true,
+            attempt_count: 1,
+            alt_unlock_submitted: false,
+            last_set_foreground_ok: first.set_foreground_ok,
+        };
+    }
+
+    let retry = attempt(true);
+    ForegroundActivationOutcome {
+        activated: retry.target_is_foreground,
+        attempt_count: 2,
+        alt_unlock_submitted: retry.alt_unlock_submitted,
+        last_set_foreground_ok: retry.set_foreground_ok,
+    }
+}
+
+/// 复核"已知的那个隐藏窗口"是否已经由应用自己显示出来（有界）。供注册应用路径复用。
+#[cfg(windows)]
+pub(crate) fn readback_hidden_window_shown(hwnd: Option<isize>) -> bool {
+    hwnd.is_some_and(|hwnd| win_impl::known_window_shown(hwnd))
+}
+
+/// 复核应用是否自己把已知隐藏窗口显示出来：6 × 200 ms（托盘图标路线与
+/// "重新拉起"共用）。冷启动到窗口出现通常在 1 s 内，没有出现就按失败处理、
+/// 回落到定点显示已知窗口的路径。
+const RELAUNCH_VISIBLE_CHECKS: u8 = 6;
+const RELAUNCH_VISIBLE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 启动之后的**有界置前**预算：10 × 150 ms。
+///
+/// 为什么必须有它（2026-10-15 现场）：ShellExecute 启动打包应用（计算器）后，
+/// 新开的窗口**不会**自动拿到前台（实测：前台窗口仍属于别的进程），用户的第一按
+/// 表现为"打开了但没到最前"、第二按才置前。启动完成后按本应用窗口口径
+/// （含 AUMID 合并）轮询，窗口一出现就强制置前。
+const LAUNCH_FOREGROUND_CHECKS: u8 = 10;
+const LAUNCH_FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// 启动完成后的有界置前；等不到窗口就返回 `Ok`（应用可能仍在启动，界面稍后自行出现）。
+#[cfg(windows)]
+fn foreground_after_launch(app: &PresetApp) -> Result<(), String> {
+    for _ in 0..LAUNCH_FOREGROUND_CHECKS {
+        if let Some(hwnd) =
+            target_window_visibility(&app.id).and_then(|visit| visit.largest_visible)
+        {
+            let activated = unsafe { win_impl::activate_known_window(hwnd) };
+            crate::ble::gatt_note(format!(
+                "app_launcher action=activate_or_launch preset={} phase=foreground_after_launch terminal_result={}",
+                app.id,
+                if activated { "passed" } else { "failed" }
+            ));
+            return if activated {
+                Ok(())
+            } else {
+                Err("Windows 拒绝将目标应用切换到前台".to_owned())
+            };
+        }
+        std::thread::sleep(LAUNCH_FOREGROUND_WAIT);
+    }
+    crate::ble::gatt_note(format!(
+        "app_launcher action=activate_or_launch preset={} phase=foreground_after_launch terminal_result=skipped reason=window_not_observed_within_budget",
+        app.id
+    ));
+    Ok(())
+}
+
+/// `SetForegroundWindow` 之后 Windows 可能异步完成前台切换，单次读回会把成功的
+/// 置前误判为失败。这里做有界复核：首次读回，失败后等待 `wait()` 再读回，最多
+/// `rechecks` 次。成功判据仍是前台读回本身，复核只影响"还要不要重试"。
+fn readback_with_recheck(
+    mut is_foreground: impl FnMut() -> bool,
+    mut wait: impl FnMut(),
+    rechecks: u8,
+) -> bool {
+    if is_foreground() {
+        return true;
+    }
+    for _ in 0..rechecks {
+        wait();
+        if is_foreground() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 已运行 → 恢复窗口并前置。区分“未找到”与“找到但 Windows 拒绝前置”，
+/// 防止后者被误报为成功或错误地再启动一个实例。
+#[cfg(windows)]
+fn activate_running(exe_names: &[String]) -> RunningActivation {
+    use std::collections::HashSet;
+
+    let wanted: HashSet<String> = exe_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+
+    // 进程快照：exe 名 → pid 集合。
+    let mut pids: HashSet<u32> = HashSet::new();
+    unsafe {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return RunningActivation::NotFound;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+            if wanted.contains(&name) {
+                pids.insert(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+    }
+    if pids.is_empty() {
+        return RunningActivation::NotFound;
+    }
+
+    activate_process_windows(&pids)
+}
+
+/// 按 Windows 激活契约返回的 PID 查找主窗口，并以与普通 EXE 相同的读回判据
+/// 恢复/前置。注册应用的启动提交成功不代表窗口已经到了前台。
+#[cfg(windows)]
+pub(crate) fn activate_process_window(pid: u32) -> bool {
+    let pids = std::collections::HashSet::from([pid]);
+    matches!(
+        activate_process_windows(&pids),
+        RunningActivation::Activated(_)
+    )
+}
+
+/// AUMID 是 Windows 用来把一个应用的多个进程和窗口关联起来的公开身份。
+/// Electron/MSIX 应用的激活契约 PID 可能不是拥有主窗口的 PID，因此按精确
+/// AUMID 收集同一应用的进程后再激活，不能只盯契约返回的单个进程。
+#[cfg(windows)]
+pub(crate) fn activate_application_window(app_user_model_id: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if matches!(
+        activate_windows_by_app_user_model_id(app_user_model_id),
+        RunningActivation::Activated(_)
+    ) {
+        crate::gatt_note(
+            "app_launcher action=identity_match source=window_aumid terminal_result=passed"
+                .to_owned(),
+        );
+        return true;
+    }
+
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+    let mut pids = std::collections::HashSet::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        if process_app_user_model_id(entry.th32ProcessID)
+            .is_some_and(|value| value.eq_ignore_ascii_case(app_user_model_id))
+        {
+            pids.insert(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    let activated = !pids.is_empty()
+        && matches!(
+            activate_process_windows(&pids),
+            RunningActivation::Activated(_)
+        );
+    if activated {
+        crate::gatt_note(
+            "app_launcher action=identity_match source=process_aumid terminal_result=passed"
+                .to_owned(),
+        );
+    }
+    activated
+}
+
+#[cfg(windows)]
+fn activate_windows_by_app_user_model_id(app_user_model_id: &str) -> RunningActivation {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let mut context = AppIdentityEnumContext {
+        app_user_model_id,
+        activation: None,
+        hidden_candidates: Vec::new(),
+        minimized_candidates: Vec::new(),
+        visible_candidates: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_app_identity_windows_proc),
+            LPARAM(&mut context as *mut AppIdentityEnumContext as isize),
+        );
+    }
+    if context.activation.is_none() {
+        context.activation = unsafe {
+            win_impl::activate_visible_or_hidden(
+                &context.minimized_candidates,
+                &context.visible_candidates,
+                &context.hidden_candidates,
+            )
+        };
+    }
+    match context.activation {
+        Some(outcome) if outcome.activated => RunningActivation::Activated(outcome),
+        Some(_) => RunningActivation::ForegroundDenied,
+        None => RunningActivation::NotFound,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn activate_executable_path(executable_path: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+    let mut pids = std::collections::HashSet::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        if process_image_path(entry.th32ProcessID)
+            .is_some_and(|image| process_image_matches_target(&image, executable_path))
+        {
+            pids.insert(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    !pids.is_empty()
+        && matches!(
+            activate_process_windows(&pids),
+            RunningActivation::Activated(_)
+        )
+}
+
+fn normalized_windows_path(value: &str) -> String {
+    value
+        .strip_prefix(r"\\?\")
+        .unwrap_or(value)
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn process_image_matches_target(image: &str, target: &str) -> bool {
+    normalized_windows_path(image) == normalized_windows_path(target)
+}
+
+/// 启动器式注册目标的「同族进程」判定（纯函数，便于单测）。
+///
+/// 背景（2026-10-02 实测）：`shell:AppsFolder\Kingsoft.Office.WPS` 的
+/// `PKEY_Link_TargetParsingPath` 解析结果是启动器 `...\WPS Office\ksolaunch.exe`，
+/// 而真正承载文档窗口的进程是 `...\WPS Office\<版本>\office6\wps.exe`。此时
+/// 「按精确路径找运行中进程」必然落空，于是每次触发都新开一个窗口。
+///
+/// 判定规则：候选必须位于解析路径的同一安装目录之下（含子目录），且不是解析
+/// 路径本身。返回 `Some(1)` 表示优先候选——exe 基名出现在 AUMID 里（如
+/// `Kingsoft.Office.WPS` ↔ `wps.exe`）；`Some(0)` 表示同目录下的其它可执行文件
+/// （可用但不优先，避免把「WPS 表格」当成「WPS 文字」）；`None` 表示不相干。
+pub fn launcher_family_rank(
+    image_path: &str,
+    resolved_path: &str,
+    app_user_model_id: &str,
+) -> Option<u8> {
+    let image = normalized_windows_path(image_path);
+    let resolved = normalized_windows_path(resolved_path);
+    if image.is_empty() || resolved.is_empty() || image == resolved {
+        return None;
+    }
+    let install_dir = resolved.rsplit_once('\\')?.0;
+    if install_dir.is_empty() || !image.starts_with(&format!("{install_dir}\\")) {
+        return None;
+    }
+    let file_name = image.rsplit('\\').next().unwrap_or_default();
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    let aumid = app_user_model_id.to_ascii_lowercase();
+    if stem.chars().count() >= 2 && aumid.contains(stem) {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+/// 启动器式目标的兜底激活：在同一安装目录下寻找同族进程并前置其窗口。
+#[cfg(windows)]
+pub(crate) fn activate_install_directory_family(
+    resolved_path: &str,
+    app_user_model_id: &str,
+) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+    let mut preferred = std::collections::HashSet::new();
+    let mut fallback = std::collections::HashSet::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        if let Some(image) = process_image_path(entry.th32ProcessID) {
+            match launcher_family_rank(&image, resolved_path, app_user_model_id) {
+                Some(1) => {
+                    preferred.insert(entry.th32ProcessID);
+                }
+                Some(_) => {
+                    fallback.insert(entry.th32ProcessID);
+                }
+                None => {}
+            }
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    let activated = !preferred.is_empty()
+        && matches!(
+            activate_process_windows(&preferred),
+            RunningActivation::Activated(_)
+        );
+    if activated {
+        return true;
+    }
+    !fallback.is_empty()
+        && matches!(
+            activate_process_windows(&fallback),
+            RunningActivation::Activated(_)
+        )
+}
+
+#[cfg(windows)]
+pub(crate) fn process_image_path(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    queried.then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+#[cfg(windows)]
+pub(crate) fn process_app_user_model_id(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let result = (|| {
+        let mut length = 0u32;
+        if unsafe { GetApplicationUserModelId(process, &mut length, None) }
+            != ERROR_INSUFFICIENT_BUFFER
+            || !(2..=4096).contains(&length)
+        {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize];
+        if unsafe {
+            GetApplicationUserModelId(process, &mut length, Some(PWSTR(buffer.as_mut_ptr())))
+        } != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let used = buffer.iter().position(|value| *value == 0)?;
+        String::from_utf16(&buffer[..used]).ok()
+    })();
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    result
+}
+
+/// 窗口可见性查询口径：与 activate_* 系列一致，用于先问"有没有可见窗口"，
+/// 再决定是直接激活还是交给应用自己的打开路径。
+#[cfg(windows)]
+pub(crate) enum WindowSelector<'a> {
+    ExecutableNames(&'a [String]),
+    ExecutablePath(&'a str),
+    AppUserModelId(&'a str),
+}
+
+/// 只读枚举结果。`largest_hidden` 是**面积最大**的隐藏候选（通常是应用主窗口），
+/// 用于复核"应用是否把我们已知的主窗口自己显示出来"，以及回落时定点显示它——
+/// 只看"有没有可见窗口"会被应用一闪而过的登录/入口小窗口骗过（2026-10-03 实测假阳性）。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowVisibility {
+    pub visible: usize,
+    pub hidden: usize,
+    pub largest_hidden: Option<isize>,
+    /// 面积最大的**可见**窗口（按 AUMID/进程匹配到的"主窗口"；用于"已运行就前置"
+    /// 而不是重新启动——打包应用重新启动会新开实例，2026-10-15 现场）。
+    pub largest_visible: Option<isize>,
+    pub visible_max_area: i64,
+    pub hidden_max_area: i64,
+}
+
+#[cfg(windows)]
+impl WindowVisibility {
+    pub(crate) const EMPTY: Self = Self {
+        visible: 0,
+        hidden: 0,
+        largest_hidden: None,
+        largest_visible: None,
+        visible_max_area: 0,
+        hidden_max_area: 0,
+    };
+
+    /// 合并两个口径（同一应用的 AUMID 与 exe 路径命中可能重叠，取较大者即可）。
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            visible: self.visible.max(other.visible),
+            hidden: self.hidden.max(other.hidden),
+            largest_hidden: match (self.largest_hidden, other.largest_hidden) {
+                (Some(left), Some(right)) => {
+                    if self.hidden_max_area >= other.hidden_max_area {
+                        Some(left)
+                    } else {
+                        Some(right)
+                    }
+                }
+                (left, right) => left.or(right),
+            },
+            largest_visible: match (self.largest_visible, other.largest_visible) {
+                (Some(left), Some(right)) => {
+                    if self.visible_max_area >= other.visible_max_area {
+                        Some(left)
+                    } else {
+                        Some(right)
+                    }
+                }
+                (left, right) => left.or(right),
+            },
+            visible_max_area: self.visible_max_area.max(other.visible_max_area),
+            hidden_max_area: self.hidden_max_area.max(other.hidden_max_area),
+        }
+    }
+}
+
+/// 目标进程/AUMID 当前可见窗口与隐藏窗口的数量（与激活路径同一份过滤规则）。
+/// 只读枚举：不显示、不置前、不写任何窗口状态。
+///
+/// 预设应用若登记了 AUMID（[`preset_aumid`]），结果**合并两个口径**——打包应用的
+/// 窗口按进程/映像名常常看不到，只有 AUMID 口径可见（2026-10-15 实测）。
+#[cfg(windows)]
+pub(crate) fn target_window_visibility(target: &str) -> Option<WindowVisibility> {
+    if crate::registered_apps::is_registered_target(target) {
+        let aumid = target.strip_prefix(crate::registered_apps::REGISTERED_PREFIX)?;
+        // AUMID 与 exe 路径两个口径都查（2026-10-19 现场：WorkBuddy 这类 Electron
+        // 应用由「扫描本机应用」登记为 `shell:AppsFolder\Vendor.App`，但它的窗口
+        // 没有 AUMID ⇒ 只按 AUMID 查会得到 0 个窗口，聚焦/记录位置报
+        // "目标应用没有可见窗口"）。shell 项里的 `System.Link.TargetParsingPath`
+        // 给出真实 exe，启动路径本来就用它，这里复用同一口径。
+        let by_identity = window_visibility(WindowSelector::AppUserModelId(aumid));
+        let by_path = crate::registered_apps::resolve_registered_executable_path(target)
+            .map_or(WindowVisibility::EMPTY, |path| {
+                window_visibility(WindowSelector::ExecutablePath(&path))
+            });
+        return Some(by_identity.merge(by_path));
+    }
+    if let Some(app) = preset_app(target) {
+        let by_exe = window_visibility(WindowSelector::ExecutableNames(&app.exe_names));
+        return Some(match preset_aumid(&app.id) {
+            Some(aumid) => by_exe.merge(window_visibility(WindowSelector::AppUserModelId(&aumid))),
+            None => by_exe,
+        });
+    }
+    if is_custom_path_target(target) {
+        let resolved = if target.to_ascii_lowercase().ends_with(".lnk") {
+            resolve_lnk(target)
+                .map(|shortcut| shortcut.exe_path)
+                .unwrap_or_else(|| target.to_owned())
+        } else {
+            target.to_owned()
+        };
+        return Some(window_visibility(WindowSelector::ExecutablePath(&resolved)));
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn window_visibility(selector: WindowSelector<'_>) -> WindowVisibility {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let (pids, app_user_model_id) = match selector {
+        WindowSelector::ExecutableNames(names) => (pids_for_exe_names(names), None),
+        WindowSelector::ExecutablePath(path) => (pids_for_executable_path(path), None),
+        WindowSelector::AppUserModelId(aumid) => (pids_for_app_user_model_id(aumid), Some(aumid)),
+    };
+    if pids.is_empty() && app_user_model_id.is_none() {
+        return WindowVisibility::EMPTY;
+    }
+    let mut context = win_impl::VisibilityEnumContext {
+        pids: &pids,
+        app_user_model_id,
+        visible: 0,
+        hidden: 0,
+        largest_hidden: None,
+        largest_hidden_area: 0,
+        largest_visible: None,
+        visible_max_area: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(win_impl::enum_visibility_proc),
+            LPARAM(&mut context as *mut win_impl::VisibilityEnumContext as isize),
+        );
+    }
+    WindowVisibility {
+        visible: context.visible,
+        hidden: context.hidden,
+        largest_hidden: context.largest_hidden,
+        largest_visible: context.largest_visible,
+        visible_max_area: context.visible_max_area,
+        hidden_max_area: context.largest_hidden_area,
+    }
+}
+
+/// 进程快照：可执行文件路径 → pid 集合（不同进程的映像路径可能大小写/前缀不同）。
+#[cfg(windows)]
+fn pids_for_executable_path(executable_path: &str) -> std::collections::HashSet<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pids = std::collections::HashSet::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return pids;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        if process_image_path(entry.th32ProcessID)
+            .as_deref()
+            .is_some_and(|image| process_image_matches_target(image, executable_path))
+        {
+            pids.insert(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+    }
+    pids
+}
+
+/// 进程快照：可执行文件名 → pid 集合。
+#[cfg(windows)]
+fn pids_for_exe_names(exe_names: &[String]) -> std::collections::HashSet<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let wanted: std::collections::HashSet<String> = exe_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut pids = std::collections::HashSet::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return pids;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+        if wanted.contains(&name) {
+            pids.insert(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+    }
+    pids
+}
+
+/// 契约 PID 可能不是拥有主窗口的 PID，因此按精确 AUMID 收集同一应用的进程。
+#[cfg(windows)]
+fn pids_for_app_user_model_id(app_user_model_id: &str) -> std::collections::HashSet<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pids = std::collections::HashSet::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return pids;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        if process_app_user_model_id(entry.th32ProcessID)
+            .is_some_and(|value| value.eq_ignore_ascii_case(app_user_model_id))
+        {
+            pids.insert(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+    }
+    pids
+}
+
+#[cfg(windows)]
+fn activate_process_windows(pids: &std::collections::HashSet<u32>) -> RunningActivation {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    // 枚举顶层窗口：找到目标进程的主窗口（无所有者、非工具窗口）→ 恢复/显示并强制置前。
+    // 优先级：最小化窗口（按键意图通常是还原它）→ 普通可见窗口 → 隐藏候选逐个回退激活。
+    let mut context = EnumContext {
+        pids,
+        activation: None,
+        hidden_candidates: Vec::new(),
+        minimized_candidates: Vec::new(),
+        visible_candidates: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_windows_proc),
+            LPARAM(&mut context as *mut EnumContext as isize),
+        );
+    }
+    if context.activation.is_none() {
+        context.activation = unsafe {
+            win_impl::activate_visible_or_hidden(
+                &context.minimized_candidates,
+                &context.visible_candidates,
+                &context.hidden_candidates,
+            )
+        };
+    }
+    match context.activation {
+        Some(outcome) if outcome.activated => RunningActivation::Activated(outcome),
+        Some(_) => RunningActivation::ForegroundDenied,
+        None => RunningActivation::NotFound,
+    }
+}
+
+/// EnumWindows 回调（extern "system" ABI，无捕获）。
+#[cfg(windows)]
+mod win_impl {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
+    use windows::Win32::UI::HiDpi::{
+        GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MENU,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetPhysicalCursorPos, GetWindow, GetWindowLongW,
+        GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_HIDE,
+        SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    };
+
+    /// 隐藏候选最多记录/尝试的个数：覆盖"消息窗口 + 主窗口 + 辅助窗口"这类组合即可，
+    /// 不宜更多——每次尝试都会显示并抢一次前台。
+    pub(super) const HIDDEN_CANDIDATE_LIMIT: usize = 3;
+
+    /// 置前读回复核：Windows 可能异步完成前台切换，读回失败要等一小段时间再确认，
+    /// 避免把"已经切过去但读回偏早"误判为失败。
+    const FOREGROUND_RECHECKS: u8 = 2;
+    const FOREGROUND_RECHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+
+    pub(super) struct EnumContext<'a> {
+        pub pids: &'a std::collections::HashSet<u32>,
+        pub activation: Option<super::ForegroundActivationOutcome>,
+        /// 目标进程的隐藏（如收进托盘）窗口候选，按枚举顺序排列；仅在无可见窗口时
+        /// 逐个回退激活。第一个候选不一定是主窗口（消息/托盘窗口可能排在前面）。
+        pub hidden_candidates: Vec<HWND>,
+        /// 最小化的窗口候选（枚举顺序）。优先于可见窗口：按键的意图通常是把它还原出来，
+        /// 而最小化窗口的 `GetWindowRect` 是退化值，不能按"第一个可见窗口"挑选。
+        pub minimized_candidates: Vec<HWND>,
+        /// 普通可见窗口候选（枚举顺序，排除最小化）。
+        pub visible_candidates: Vec<HWND>,
+    }
+
+    fn record_minimized_candidate(candidates: &mut Vec<HWND>, hwnd: HWND) {
+        if candidates.len() < HIDDEN_CANDIDATE_LIMIT {
+            candidates.push(hwnd);
+        }
+    }
+
+    /// 只读枚举：统计目标（pid 集合 / 窗口 AUMID）当前可见与隐藏的候选窗口数量，
+    /// 并记下**面积最大**的隐藏候选（通常是主窗口，用于复核与定点回落）。
+    pub(super) struct VisibilityEnumContext<'a> {
+        pub pids: &'a std::collections::HashSet<u32>,
+        pub app_user_model_id: Option<&'a str>,
+        pub visible: usize,
+        pub hidden: usize,
+        pub largest_hidden: Option<isize>,
+        pub largest_hidden_area: i64,
+        pub largest_visible: Option<isize>,
+        pub visible_max_area: i64,
+    }
+
+    pub(super) unsafe extern "system" fn enum_visibility_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let context = &mut *(lparam.0 as *mut VisibilityEnumContext);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let by_pid = context.pids.contains(&pid);
+        let by_identity = context.app_user_model_id.is_some_and(|value| {
+            window_app_user_model_id(hwnd).is_some_and(|id| id.eq_ignore_ascii_case(value))
+        });
+        if !(by_pid || by_identity) || !eligible_window_without_logging(hwnd) {
+            return BOOL::from(true);
+        }
+        let area = layout_size(hwnd)
+            .map(|(width, height)| i64::from(width) * i64::from(height))
+            .unwrap_or(0);
+        if IsWindowVisible(hwnd).as_bool() {
+            context.visible += 1;
+            if area >= context.visible_max_area {
+                context.visible_max_area = area;
+                context.largest_visible = Some(hwnd.0 as isize);
+            }
+        } else {
+            context.hidden += 1;
+            if area > context.largest_hidden_area {
+                context.largest_hidden_area = area;
+                context.largest_hidden = Some(hwnd.0 as isize);
+            }
+        }
+        BOOL::from(true)
+    }
+
+    /// 定点显示并置前一个已知窗口（回落用）。返回是否读回到前台。
+    pub(super) unsafe fn activate_known_window(hwnd: isize) -> bool {
+        let window = HWND(hwnd as *mut core::ffi::c_void);
+        show_and_force_foreground(window).activated
+    }
+
+    /// 已知窗口的只读身份（窗口类名 + 布局尺寸），只用于日志辨别被显示的窗口
+    /// 是主窗口还是登录/入口小窗；不含窗口标题（可能含个人信息）。
+    pub(super) unsafe fn window_identity(hwnd: isize) -> (String, Option<(i32, i32)>) {
+        let window = HWND(hwnd as *mut core::ffi::c_void);
+        (window_class_name(window), layout_size(window))
+    }
+
+    /// 复核"已知的那个隐藏窗口"是否已经由应用自己显示出来（有界）。
+    pub(super) fn known_window_shown(hwnd: isize) -> bool {
+        let target = HWND(hwnd as *mut core::ffi::c_void);
+        super::readback_with_recheck(
+            || unsafe { IsWindowVisible(target) }.as_bool(),
+            || std::thread::sleep(super::RELAUNCH_VISIBLE_WAIT),
+            super::RELAUNCH_VISIBLE_CHECKS,
+        )
+    }
+
+    pub(super) struct AppIdentityEnumContext<'a> {
+        pub app_user_model_id: &'a str,
+        pub activation: Option<super::ForegroundActivationOutcome>,
+        pub hidden_candidates: Vec<HWND>,
+        pub minimized_candidates: Vec<HWND>,
+        pub visible_candidates: Vec<HWND>,
+    }
+
+    fn record_hidden_candidate(candidates: &mut Vec<HWND>, hwnd: HWND) {
+        if candidates.len() < HIDDEN_CANDIDATE_LIMIT {
+            candidates.push(hwnd);
+        }
+    }
+
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buffer = [0u16; 256];
+        let length = unsafe { GetClassNameW(hwnd, &mut buffer) }.max(0) as usize;
+        String::from_utf16_lossy(&buffer[..length])
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct AltUnlockResult {
+        pub pair_submitted: bool,
+        pub physical_alt_held: bool,
+    }
+
+    // 进程/AUMID 只能确定应用身份，不能确定 HWND 的用途。Electron 等应用会
+    // 在同一身份下创建崩溃监视、消息、托盘与渲染辅助窗口；它们也可能无 owner、
+    // 非 WS_EX_TOOLWINDOW。窗口类只排除已知的框架辅助用途，尺寸兜底排除
+    // 尚未布局的消息窗口；仅对 Chromium 主窗口类检查标题是否存在，
+    // 不读取标题内容，也不以应用名称作判断。
+    pub(super) fn window_rejection_reason(
+        class_name: &str,
+        width: i32,
+        height: i32,
+        owned: bool,
+        cloaked: bool,
+        has_title: bool,
+    ) -> Option<&'static str> {
+        if owned {
+            return Some("owned");
+        }
+        if cloaked {
+            return Some("cloaked");
+        }
+        // 消息/托盘窗口类：无内容、通常与屏幕同尺寸，但可能无 owner、非工具窗口、
+        // 有正常尺寸，从而骗过下面所有兜底。2026-10-03 真机实测：应用收进托盘时
+        // 托盘图标消息窗口（`…TrayIconMessageWindowClass`，1920×1025）在 EnumWindows
+        // 顺序里排在真正主窗口（`…QWindowIcon`）之前；把它当"主窗口"显示出来会得到
+        // 一个盖住整屏、点击无反应的空白窗口（用户报告"打开的目标应用点不动"）。
+        if class_name.starts_with("crashpad_")
+            || class_name == "Base_PowerMessageWindow"
+            || class_name == "Chrome_WidgetWin_0"
+            || class_name.contains("NotifyIconHostWindow")
+            || class_name.contains("SystemPreferencesHostWindow")
+            || class_name == "Chrome_StatusTrayWindow"
+            || class_name.contains("MessageWindow")
+            || class_name.contains("TrayIcon")
+        {
+            return Some("auxiliary_class");
+        }
+        // Chromium/Electron 的无标题 Chrome_WidgetWin_1 也可能是预创建的
+        // 空白 BrowserWindow。即使它有正常尺寸和 WS_EX_APPWINDOW，也不能
+        // 在应用自己的激活契约完成前把它强制显示出来。
+        if class_name == "Chrome_WidgetWin_1" && !has_title {
+            return Some("untitled_chromium_window");
+        }
+        if width < 120 || height < 80 {
+            return Some("small_or_unlaid_out");
+        }
+        None
+    }
+
+    /// 窗口"布局尺寸"：最小化窗口用 `GetWindowPlacement` 的还原矩形。
+    /// `GetWindowRect` 对最小化窗口返回退化值（实测 160×28），会被尺寸兜底误判成
+    /// "尚未布局的小窗口"——而最小化的主窗口恰恰是按键后要还原的目标（2026-10-03 实测：
+    /// 应用最小化后主窗口被排除，只剩登录小窗口可选，用户看到的就是那个小窗口）。
+    unsafe fn layout_size(hwnd: HWND) -> Option<(i32, i32)> {
+        if IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                return Some((
+                    placement.rcNormalPosition.right - placement.rcNormalPosition.left,
+                    placement.rcNormalPosition.bottom - placement.rcNormalPosition.top,
+                ));
+            }
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some((rect.right - rect.left, rect.bottom - rect.top))
+    }
+
+    unsafe fn eligible_window(hwnd: HWND) -> bool {
+        eligible_window_with_logging(hwnd, true)
+    }
+
+    /// 只读查询用的静默版本：不写候选诊断日志（`window_visibility` 每次按键都会问一次，
+    /// 否则会把候选日志翻倍）。
+    unsafe fn eligible_window_without_logging(hwnd: HWND) -> bool {
+        eligible_window_with_logging(hwnd, false)
+    }
+
+    unsafe fn eligible_window_with_logging(hwnd: HWND, log: bool) -> bool {
+        let owned = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND::default()).0 != std::ptr::null_mut();
+        let tool = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & (WS_EX_TOOLWINDOW.0 as u32) != 0;
+        if tool {
+            if log {
+                crate::ble::gatt_note(
+                    "app_launcher action=window_candidate terminal_result=rejected reason=tool_window"
+                        .to_owned(),
+                );
+            }
+            return false;
+        }
+        let class_name = window_class_name(hwnd);
+        let class_len = class_name.len();
+        let mut rect = RECT::default();
+        let has_rect = GetWindowRect(hwnd, &mut rect).is_ok();
+        let layout = layout_size(hwnd);
+        let has_rect = has_rect && layout.is_some();
+        let (width, height) = layout.unwrap_or((rect.right - rect.left, rect.bottom - rect.top));
+        let mut cloaked = 0i32;
+        let cloak_result = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let reason = if class_len == 0 {
+            Some("class_unavailable")
+        } else if !has_rect {
+            Some("rect_unavailable")
+        } else if cloak_result.is_err() {
+            Some("cloak_unavailable")
+        } else {
+            window_rejection_reason(
+                &class_name,
+                width,
+                height,
+                owned,
+                cloaked != 0,
+                GetWindowTextLengthW(hwnd) > 0,
+            )
+        };
+        if log {
+            crate::ble::gatt_note(format!(
+                "app_launcher action=window_candidate terminal_result={} reason={} class={} visible={} minimized={} size_class={}",
+                if reason.is_none() { "accepted" } else { "rejected" },
+                reason.unwrap_or("main_candidate"),
+                class_name,
+                IsWindowVisible(hwnd).as_bool(),
+                IsIconic(hwnd).as_bool(),
+                if !has_rect { "unknown" } else if width < 120 || height < 80 { "small" } else { "normal" },
+            ));
+        }
+        reason.is_none()
+    }
+
+    pub(super) unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let context = &mut *(lparam.0 as *mut EnumContext);
+        if context.activation.is_some() {
+            return BOOL::from(true);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if !context.pids.contains(&pid) {
+            return BOOL::from(true);
+        }
+        if !eligible_window(hwnd) {
+            return BOOL::from(true);
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            // 最小化窗口优先：按键的意图通常是把它还原出来，而它的 GetWindowRect 是
+            // 退化值，不能按"第一个可见窗口"挑选（2026-10-03 用户实测：应用最小化后
+            // 按键，主窗口被排除、只剩登录小窗口被激活）。因此不提前停止枚举。
+            if IsIconic(hwnd).as_bool() {
+                record_minimized_candidate(&mut context.minimized_candidates, hwnd);
+            } else {
+                record_minimized_candidate(&mut context.visible_candidates, hwnd);
+            }
+            return BOOL::from(true);
+        }
+        // 隐藏（如收进托盘）的窗口：记录为候选，枚举结束后再逐个激活。
+        record_hidden_candidate(&mut context.hidden_candidates, hwnd);
+        BOOL::from(true)
+    }
+
+    pub(super) unsafe extern "system" fn enum_app_identity_windows_proc(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let context = &mut *(lparam.0 as *mut AppIdentityEnumContext);
+        if context.activation.is_some() {
+            return BOOL::from(true);
+        }
+        if !window_app_user_model_id(hwnd)
+            .is_some_and(|value| value.eq_ignore_ascii_case(context.app_user_model_id))
+            || !eligible_window(hwnd)
+        {
+            return BOOL::from(true);
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            // 同 pid 路径：最小化窗口优先，且不提前停止枚举。
+            if IsIconic(hwnd).as_bool() {
+                record_minimized_candidate(&mut context.minimized_candidates, hwnd);
+            } else {
+                record_minimized_candidate(&mut context.visible_candidates, hwnd);
+            }
+            return BOOL::from(true);
+        }
+        record_hidden_candidate(&mut context.hidden_candidates, hwnd);
+        BOOL::from(true)
+    }
+
+    unsafe fn window_app_user_model_id(hwnd: HWND) -> Option<String> {
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::Win32::System::Com::StructuredStorage::{
+            PropVariantClear, PropVariantToString,
+        };
+        use windows::Win32::UI::Shell::PropertiesSystem::{
+            IPropertyStore, SHGetPropertyStoreForWindow,
+        };
+
+        const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+            fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+            pid: 5,
+        };
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let mut value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let mut buffer = [0u16; 4096];
+        let converted = PropVariantToString(&value, &mut buffer).is_ok();
+        let _ = PropVariantClear(&mut value);
+        if !converted {
+            return None;
+        }
+        let used = buffer.iter().position(|item| *item == 0)?;
+        String::from_utf16(&buffer[..used]).ok()
+    }
+
+    /// 显示（若隐藏）/还原（若最小化）目标窗口并强制置前。
+    /// 绕过 Windows 前台锁定（foreground lock）：菜单键的"打开应用"事件来自后台
+    /// 进程的引擎线程，直接 `SetForegroundWindow` 会静默失败（仅任务栏闪烁、不置前）。
+    /// 用 `AttachThreadInput` 把本线程输入挂到当前前台线程，使置前调用被视为前台线程
+    /// 发起而获准。不使用 TOPMOST 置顶：短暂的 topmost 状态会污染窗口常驻 Z 序，
+    /// 且与 `window.hide()`（关到托盘）交互时会造成窗口无法正常隐藏；仅依赖
+    /// attach + SetForegroundWindow（真机已验证的前台切换方式）。
+    pub(super) unsafe fn show_and_force_foreground(
+        hwnd: HWND,
+    ) -> super::ForegroundActivationOutcome {
+        let mut target_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        let self_window = target_pid == GetCurrentProcessId();
+        let visible_before = IsWindowVisible(hwnd).as_bool();
+        // 恢复可见性走 Win32（同步生效，确保紧随其后的抢前台有效）。
+        // 对**本进程**窗口，这会让 tao 的 `WindowFlags::VISIBLE` 缓存与真实状态
+        // 脱节，因此调用方（`activate_or_launch` 的 shengjian 分支）必须随后调用
+        // `SELF_SHOW_SYNC` 把缓存同步回来，否则 `window.hide()`（点 X 关到托盘）
+        // 会被判为"无差异"而跳过（2026-09-16 真机实测）。
+        let took_show_path = !visible_before;
+        if took_show_path {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        } else if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut outcome = super::drive_foreground_activation(|use_alt_unlock| {
+            foreground_attempt(hwnd, use_alt_unlock)
+        });
+        // 前台切换可能异步完成：读回失败时先有界复核，避免误判失败后去显示下一个候选。
+        let verified_by_recheck = !outcome.activated
+            && super::readback_with_recheck(
+                || foreground_matches_window(GetForegroundWindow().0 as isize, hwnd.0 as isize),
+                || std::thread::sleep(FOREGROUND_RECHECK_WAIT),
+                FOREGROUND_RECHECKS,
+            );
+        if verified_by_recheck {
+            outcome.activated = true;
+        }
+        crate::ble::gatt_note(format!(
+            "app_launcher action=show_and_force_foreground terminal_result={} target_result={} class={} self_window={self_window} visible_before={visible_before} took_show_path={took_show_path} attempt_count={} alt_unlock_submitted={} set_foreground_ok={} verified_by_recheck={verified_by_recheck}",
+            if outcome.activated { "passed" } else { "failed" },
+            if outcome.activated { "foreground_observed" } else { "foreground_denied" },
+            window_class_name(hwnd),
+            outcome.attempt_count,
+            outcome.alt_unlock_submitted,
+            outcome.last_set_foreground_ok,
+        ));
+        outcome
+    }
+
+    /// 按优先级激活：最小化候选（还原并置前）→ 可见候选 → 隐藏候选逐个回退。
+    /// 全部失败返回 None（调用方按"被拒绝"处理，不会再启实例）。
+    pub(super) unsafe fn activate_visible_or_hidden(
+        minimized: &[HWND],
+        visible: &[HWND],
+        hidden: &[HWND],
+    ) -> Option<super::ForegroundActivationOutcome> {
+        for hwnd in minimized.iter().chain(visible.iter()) {
+            let outcome = show_and_force_foreground(*hwnd);
+            crate::ble::gatt_note(format!(
+                "app_launcher action=visible_candidate_attempt class={} minimized={} terminal_result={}",
+                window_class_name(*hwnd),
+                minimized.contains(hwnd),
+                if outcome.activated { "passed" } else { "failed" },
+            ));
+            if outcome.activated {
+                return Some(outcome);
+            }
+        }
+        activate_hidden_candidates(hidden)
+    }
+
+    /// 按枚举顺序逐个尝试隐藏候选：显示（若隐藏）并置前 → 读回复核。某个候选没有
+    /// 拿到前台时，若本次是它被我们显示出来的，先恢复隐藏再试下一个，避免把无内容
+    /// 的空白窗口留在屏幕上。全部失败返回 None（调用方按"被拒绝"处理，不会再启实例）。
+    pub(super) unsafe fn activate_hidden_candidates(
+        candidates: &[HWND],
+    ) -> Option<super::ForegroundActivationOutcome> {
+        for (index, hwnd) in candidates.iter().take(HIDDEN_CANDIDATE_LIMIT).enumerate() {
+            let visible_before = IsWindowVisible(*hwnd).as_bool();
+            let outcome = show_and_force_foreground(*hwnd);
+            let restored =
+                if !outcome.activated && !visible_before && IsWindowVisible(*hwnd).as_bool() {
+                    let _ = ShowWindow(*hwnd, SW_HIDE);
+                    !IsWindowVisible(*hwnd).as_bool()
+                } else {
+                    false
+                };
+            crate::ble::gatt_note(format!(
+                "app_launcher action=hidden_candidate_attempt attempt={} class={} terminal_result={} reason={} restored_hidden={restored}",
+                index + 1,
+                window_class_name(*hwnd),
+                if outcome.activated { "passed" } else { "failed" },
+                if outcome.activated { "foreground_observed" } else { "foreground_not_observed" },
+            ));
+            if outcome.activated {
+                return Some(outcome);
+            }
+        }
+        None
+    }
+
+    unsafe fn foreground_attempt(hwnd: HWND, use_alt_unlock: bool) -> super::ForegroundAttempt {
+        let foreground = GetForegroundWindow();
+        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0 && foreground_thread != current_thread;
+        let attach_ok =
+            !attached || AttachThreadInput(foreground_thread, current_thread, true).as_bool();
+
+        let (set_foreground_ok, alt_unlock) = if use_alt_unlock {
+            with_alt_foreground_unlock(|| SetForegroundWindow(hwnd).as_bool())
+        } else {
+            (
+                SetForegroundWindow(hwnd).as_bool(),
+                AltUnlockResult {
+                    pair_submitted: false,
+                    physical_alt_held: false,
+                },
+            )
+        };
+
+        if attached && attach_ok {
+            let _ = AttachThreadInput(foreground_thread, current_thread, false);
+        }
+
+        // SetForegroundWindow 的 BOOL 不是产品成功判据；读回选定的前台 HWND。
+        let target_is_foreground =
+            foreground_matches_window(GetForegroundWindow().0 as isize, hwnd.0 as isize);
+        crate::ble::gatt_note(format!(
+            "app_launcher action=foreground_attempt use_alt_unlock={use_alt_unlock} physical_alt_held={} attach_requested={attached} attach_ok={attach_ok} alt_unlock_submitted={} set_foreground_ok={set_foreground_ok} target_is_foreground={target_is_foreground}",
+            alt_unlock.physical_alt_held,
+            alt_unlock.pair_submitted,
+        ));
+        super::ForegroundAttempt {
+            set_foreground_ok,
+            target_is_foreground,
+            alt_unlock_submitted: alt_unlock.pair_submitted,
+        }
+    }
+
+    /// Windows 在用户按 Alt 后会解除 foreground lock。这里仅在普通前置失败后
+    /// 或即将经 Shell 启动/激活目标时，成对提交 Alt DOWN/UP 包住操作；物理 Alt
+    /// 已按住时严格跳过，避免把用户自己的按住态提前释放。
+    pub(crate) fn with_alt_foreground_unlock<T>(
+        operation: impl FnOnce() -> T,
+    ) -> (T, AltUnlockResult) {
+        unsafe {
+            let physical_alt_held = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let alt_down_submitted = !physical_alt_held && submit_alt_edge(false);
+            let value = operation();
+            let alt_up_submitted = if alt_down_submitted {
+                let submitted = submit_alt_edge(true);
+                if !submitted {
+                    // SendInput 部分失败时再补一次释放，不能把 Alt 留在按下态。
+                    let _ = submit_alt_edge(true);
+                }
+                submitted
+            } else {
+                false
+            };
+            (
+                value,
+                AltUnlockResult {
+                    pair_submitted: alt_down_submitted && alt_up_submitted,
+                    physical_alt_held,
+                },
+            )
+        }
+    }
+
+    pub(super) fn foreground_matches_window(foreground: isize, target: isize) -> bool {
+        foreground != 0 && foreground == target
+    }
+
+    /// 该窗口当前是否持有前台（点按前的前置条件校验）。
+    pub(super) fn window_is_foreground(hwnd_raw: isize) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        foreground_matches_window(foreground.0 as isize, hwnd_raw)
+    }
+
+    /// 物理像素口径下的窗口矩形 `(x, y, width, height)`；最小化/退化矩形返回 `None`。
+    pub(super) fn window_rect_physical(hwnd_raw: isize) -> Option<(f64, f64, f64, f64)> {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        with_physical_dpi(|| unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).ok()?;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            Some((
+                f64::from(rect.left),
+                f64::from(rect.top),
+                f64::from(width),
+                f64::from(height),
+            ))
+        })
+    }
+
+    /// 物理像素口径下的当前光标位置。
+    pub(super) fn cursor_position_physical() -> Option<(f64, f64)> {
+        with_physical_dpi(|| unsafe {
+            let mut point = POINT::default();
+            GetPhysicalCursorPos(&mut point).ok()?;
+            Some((f64::from(point.x), f64::from(point.y)))
+        })
+    }
+
+    /// 在线程上临时建立 Per-Monitor V2 上下文，保证读到的坐标是物理像素
+    /// （与 `send_input_windows` 的鼠标操作同一口径）。
+    pub(super) fn with_physical_dpi<T>(operation: impl FnOnce() -> T) -> T {
+        let previous = unsafe { GetThreadDpiAwarenessContext() };
+        if previous.0.is_null() {
+            return operation();
+        }
+        let switched =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if switched.0.is_null() {
+            return operation();
+        }
+        struct DpiGuard(DPI_AWARENESS_CONTEXT);
+        impl Drop for DpiGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
+        let _guard = DpiGuard(previous);
+        operation()
+    }
+
+    unsafe fn submit_alt_edge(key_up: bool) -> bool {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(VK_MENU.0),
+                    wScan: 0,
+                    dwFlags: if key_up {
+                        KEYBD_EVENT_FLAGS(KEYEVENTF_KEYUP.0)
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1
+    }
+}
+
+/// 目标应用当前可见主窗口的物理矩形 `(x, y, width, height)`。
+///
+/// 供「记录点击位置」与「按记录位置聚焦」共用：两者必须用同一口径的窗口矩形，
+/// 否则比例换算会引入系统性偏移。
+#[cfg(windows)]
+pub(crate) fn target_window_rect(target: &str) -> Option<(f64, f64, f64, f64)> {
+    let visibility = target_window_visibility(target)?;
+    let hwnd = visibility.largest_visible?;
+    win_impl::window_rect_physical(hwnd)
+}
+
+/// 「记录点击位置」：物理光标必须落在目标应用的可见窗口内。
+///
+/// 面向完全不暴露无障碍接口的应用（2026-10-15 实测：自绘界面对
+/// `OBJID_CLIENT` / `UiaRootObjectId` 都返回 0，UIA 树里没有任何可聚焦元素）。
+/// 学习只读取光标位置与窗口矩形，不读任何内容。
+#[cfg(windows)]
+pub fn learn_focus_point(target: &str) -> Result<crate::focus::RecordedPoint, String> {
+    let started = std::time::Instant::now();
+    let cursor = win_impl::cursor_position_physical();
+    let rect = target_window_rect(target);
+    let outcome = crate::focus::RecordedPoint::from_cursor(cursor, rect).ok_or_else(|| {
+        if cursor.is_none() {
+            "cursor_unavailable"
+        } else if rect.is_none() {
+            "target_window_missing"
+        } else {
+            "cursor_outside_target"
+        }
+        .to_owned()
+    })?;
+    crate::ble::gatt_note(format!(
+        "app_launcher action=learn_focus_point phase=completed terminal_result=passed window={}x{} elapsed_ms={}",
+        outcome.window_width,
+        outcome.window_height,
+        started.elapsed().as_millis()
+    ));
+    Ok(outcome)
+}
+
+#[cfg(not(windows))]
+pub fn learn_focus_point(_target: &str) -> Result<crate::focus::RecordedPoint, String> {
+    Err("unsupported".to_owned())
+}
+
+/// 等待目标应用成为前台窗口（有界）。
+///
+/// 聚焦服务按「当前前台进程」执行；`activate_or_launch` 的激活是异步完成的，
+/// 提交聚焦请求前若不等一下，前几次尝试会打在旧前台应用上，重试预算被白白耗尽
+/// （2026-10-19 现场：嵌套组合动作里 `attempts=3 reason=timeout`，单独执行却成功）。
+#[cfg(windows)]
+pub(crate) fn wait_for_target_foreground(target: &str, timeout: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    let deadline = started + timeout;
+    let mut observed = false;
+    loop {
+        let foreground = target_window_visibility(target)
+            .and_then(|visibility| visibility.largest_visible)
+            .is_some_and(win_impl::window_is_foreground);
+        if foreground {
+            observed = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    crate::ble::gatt_note(format!(
+        "focus_wait_foreground phase=completed terminal_result={} elapsed_ms={}",
+        if observed { "passed" } else { "timeout" },
+        started.elapsed().as_millis()
+    ));
+    observed
+}
+
+#[cfg(not(windows))]
+pub(crate) fn wait_for_target_foreground(_target: &str, _timeout: std::time::Duration) -> bool {
+    false
+}
+
+/// 按记录的相对坐标聚焦：等到目标窗口出现且在前面，再换算绝对坐标。
+///
+/// 目标窗口的当前尺寸必须与记录时相差不超过 25%，否则拒绝点击（布局变化后位置
+/// 不再可信，宁可失败也不要点错地方）。失败原因为稳定 token：
+/// `target_window_missing` / `not_foreground` / `window_size_changed`。
+#[cfg(windows)]
+pub fn recorded_point_absolute(
+    target: &str,
+    point: &crate::focus::RecordedPoint,
+) -> Result<(i32, i32), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        let hwnd = target_window_visibility(target).and_then(|visit| visit.largest_visible);
+        match hwnd {
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("target_window_missing".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            Some(raw) => {
+                if !win_impl::window_is_foreground(raw) {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("not_foreground".to_owned());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    continue;
+                }
+                let rect = win_impl::window_rect_physical(raw)
+                    .ok_or_else(|| "target_window_missing".to_owned())?;
+                return point
+                    .absolute_in(rect)
+                    .ok_or_else(|| "window_size_changed".to_owned());
+            }
+        }
+    }
+}
+
+/// `launch_app` 之后的等待：目标窗口出现（用于「按记录位置点击」前拿到真实矩形）。
+#[cfg(windows)]
+pub(crate) fn win_impl_window_rect(hwnd: isize) -> Option<(f64, f64, f64, f64)> {
+    win_impl::window_rect_physical(hwnd)
+}
+
+#[cfg(windows)]
+use win_impl::{
+    enum_app_identity_windows_proc, enum_windows_proc, show_and_force_foreground,
+    AppIdentityEnumContext, EnumContext,
+};
+
+#[cfg(windows)]
+pub(crate) use win_impl::with_alt_foreground_unlock;
+
+/// 启动新实例（短命线程内 COM 初始化后 ShellExecuteW，避免引擎线程套间约束）。
+#[cfg(windows)]
+fn launch_new(exe_names: &[String]) -> Result<(), String> {
+    let exes: Vec<String> = exe_names.to_vec();
+    let handle = std::thread::Builder::new()
+        .name("shengjian-app-launch".to_owned())
+        .spawn(move || {
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            // ShellExecuteW 依赖 OLE 初始化：短命线程内初始化并配对释放。
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+            }
+            let mut last_error = String::new();
+            for exe in &exes {
+                let wide: Vec<u16> = exe.encode_utf16().chain(Some(0)).collect();
+                let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+                let (result, unlock) = with_alt_foreground_unlock(|| unsafe {
+                    ShellExecuteW(
+                        None,
+                        PCWSTR(verb.as_ptr()),
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                });
+                crate::ble::gatt_note(format!(
+                    "app_launcher action=launch_new phase=foreground_handoff alt_unlock_submitted={} physical_alt_held={}",
+                    unlock.pair_submitted, unlock.physical_alt_held
+                ));
+                // 返回值 > 32 表示成功（ShellExecuteW 旧式约定）。
+                if result.0 as usize > 32 {
+                    unsafe {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                    return Ok(());
+                }
+                last_error = format!("ShellExecuteW 返回 {result:?}");
+            }
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+            Err(last_error)
+        })
+        .map_err(|error| format!("启动线程失败：{error}"))?;
+    handle
+        .join()
+        .unwrap_or_else(|_| Err("启动线程异常退出".to_owned()))
+}
+
+#[cfg(not(windows))]
+fn launch_path(_path: &str) -> Result<(), String> {
+    Err("打开应用仅在 Windows 上可用".to_owned())
+}
+
+/// 按完整路径启动（短命 COM 线程内 ShellExecuteW，支持 .exe/.lnk）。
+#[cfg(windows)]
+pub(crate) fn launch_path(path: &str) -> Result<(), String> {
+    launch_explicit(path, None, None, true)
+}
+
+/// 按完整路径启动（可带参数与工作目录；短命 COM 线程内 ShellExecuteW）。
+/// 启动后短暂保活线程：覆盖 shell 异步派生链路（.lnk 场景），避免
+/// 线程退出中止挂起的启动（2026-09-06 实证）。
+#[cfg(windows)]
+fn launch_explicit(
+    target: &str,
+    arguments: Option<&str>,
+    working_dir: Option<&str>,
+    foreground_unlock: bool,
+) -> Result<(), String> {
+    let target = target.to_owned();
+    let arguments = arguments.map(str::to_owned);
+    let working_dir = working_dir.map(str::to_owned);
+    let handle = std::thread::Builder::new()
+        .name("shengjian-app-launch-path".to_owned())
+        .spawn(move || {
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+            }
+            let to_wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+            let wide = to_wide(&target);
+            let verb = to_wide("open");
+            let args = arguments.as_deref().map(to_wide);
+            let dir = working_dir.as_deref().map(to_wide);
+            let args_ptr = args
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null());
+            let dir_ptr = dir
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null());
+            // 只有"激活/启动应用"路径需要解除 foreground lock。打开目录等无前台
+            // 诉求的路径必须跳过 Alt 注入：Alt 按住期间调用 shell 会干扰 explorer，
+            // ShellExecuteW 可能长时间不返回（2026-09-26 CI 实测卡死）。
+            let (result, unlock) = if foreground_unlock {
+                let (value, unlock) = with_alt_foreground_unlock(|| unsafe {
+                    ShellExecuteW(
+                        None,
+                        PCWSTR(verb.as_ptr()),
+                        PCWSTR(wide.as_ptr()),
+                        args_ptr,
+                        dir_ptr,
+                        SW_SHOWNORMAL,
+                    )
+                });
+                (value, Some(unlock))
+            } else {
+                (
+                    unsafe {
+                        ShellExecuteW(
+                            None,
+                            PCWSTR(verb.as_ptr()),
+                            PCWSTR(wide.as_ptr()),
+                            args_ptr,
+                            dir_ptr,
+                            SW_SHOWNORMAL,
+                        )
+                    },
+                    None,
+                )
+            };
+            let (alt_unlock_submitted, physical_alt_held) = match unlock {
+                Some(unlock) => (unlock.pair_submitted, unlock.physical_alt_held),
+                None => (false, false),
+            };
+            crate::ble::gatt_note(format!(
+                "app_launcher action=launch_explicit phase=foreground_handoff foreground_unlock={foreground_unlock} alt_unlock_submitted={alt_unlock_submitted} physical_alt_held={physical_alt_held}"
+            ));
+            // 保活：给 shell 的异步派生留出完成窗口。
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+            if result.0 as usize > 32 {
+                Ok(())
+            } else {
+                Err(format!("ShellExecuteW 返回 {result:?}"))
+            }
+        })
+        .map_err(|error| format!("启动线程失败：{error}"))?;
+    handle
+        .join()
+        .unwrap_or_else(|_| Err("启动线程异常退出".to_owned()))
+}
+
+/// 在系统文件资源管理器里打开目录（"打开日志目录"入口）。
+///
+/// 复用 `launch_explicit` 的 ShellExecuteW 链路而不是另起 `explorer.exe` 子进程：
+/// 目录的 "open" 动词本来就由 shell 处理，两者等价，但复用能继承已验证的
+/// COM 套间初始化与 80ms 保活（2026-09-06 实证：线程过早退出会中止挂起的启动）。
+///
+/// 目录不存在时不在这里创建——资源管理器会弹出系统"找不到"对话框，那是误导性的
+/// 用户可见错误。调用方应先确保目录存在（见 src-tauri 的 `open_log_directory`）。
+#[cfg(windows)]
+pub fn open_directory(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("目录不存在".to_owned());
+    }
+    launch_explicit(&path.to_string_lossy(), None, None, false)
+}
+
+#[cfg(not(windows))]
+pub fn open_directory(_path: &std::path::Path) -> Result<(), String> {
+    Err("打开目录仅在 Windows 上可用".to_owned())
+}
+
+/// 打开固定的 Windows 设置页（`ms-settings:` URI）。
+///
+/// 只接受 `ms-settings:` 前缀：URI 一律来自本仓库代码里的固定映射（向导的
+/// 「打开蓝牙设置」入口），不做成"打开任意 URI"的通用能力——与
+/// `open_directory` 同款最小权限考虑（WebView 不能借此打开任意目标）。
+/// 复用 `launch_explicit` 已验证的 COM 套间初始化与 80ms 保活链路；
+/// 不解除 foreground lock（设置页场景与"打开目录"同类，2026-09-26 教训：
+/// Alt 按住期间解锁会干扰 explorer）。
+#[cfg(windows)]
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    if !uri.starts_with("ms-settings:") {
+        return Err("只支持打开系统设置页".to_owned());
+    }
+    launch_explicit(uri, None, None, false)
+}
+
+#[cfg(not(windows))]
+pub fn open_uri(_uri: &str) -> Result<(), String> {
+    Err("打开系统设置仅在 Windows 上可用".to_owned())
+}
+
+/// 组合动作「打开网址」：只接受 `shengjian_domain` 校验过的 http/https 完整网址
+/// （保存与运行前各挡一次；本地文件、自定义 Scheme、账号密码、控制字符一律拒绝），
+/// 交给系统默认浏览器。复用 `launch_explicit` 已验证的 COM 套间初始化与保活链路。
+///
+/// 隐私：网址内容不进日志（调用方只记录 action 名与结果）。
+#[cfg(windows)]
+pub fn open_web_url(url: &str) -> Result<(), String> {
+    shengjian_domain::validate_http_url(url)
+        .map_err(|_| "只能打开 http 或 https 网址".to_owned())?;
+    launch_explicit(url, None, None, false)
+}
+
+#[cfg(not(windows))]
+pub fn open_web_url(_url: &str) -> Result<(), String> {
+    Err("打开网址仅在 Windows 上可用".to_owned())
+}
+
+/// 组合动作「等待应用」的就绪判据（只读枚举：不显示、不置前、不写任何窗口状态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplicationReadiness {
+    /// 进程/窗口存在（含最小化与收在托盘）。
+    pub running: bool,
+    /// 目标**进程**存在（Toolhelp 快照按映像名/路径匹配）。
+    ///
+    /// UWP / 打包应用（计算器、设置等）没有归属自己的可见窗口——窗口属于
+    /// `ApplicationFrameHost.exe`，按 pid 匹配窗口永远看不到它们；这一路是唯一
+    /// 能确认「应用确实起来了」的判据（2026-10-15 现场：打开计算器等满 8 秒
+    /// 被判失败，实际已打开）。
+    pub running_process: bool,
+    /// 存在可见窗口。
+    pub visible_window: bool,
+    /// 判据是否可用：目标无法解析（未知 id/路径）时为 false，
+    /// 等待步骤按"不可判定"处理而不是谎报就绪。
+    pub known: bool,
+}
+
+/// 解析目标并按既有窗口枚举口径读取就绪状态。
+#[cfg(windows)]
+pub fn application_readiness(target: &str) -> ApplicationReadiness {
+    let unknown = ApplicationReadiness {
+        running: false,
+        running_process: false,
+        visible_window: false,
+        known: false,
+    };
+    let (visibility, running_process) = if crate::registered_apps::is_registered_target(target) {
+        match target.strip_prefix(crate::registered_apps::REGISTERED_PREFIX) {
+            Some(aumid) => {
+                // 与聚焦/记录位置同一口径：AUMID + shell 解析出的 exe 路径。
+                // 只按 AUMID 查会漏掉 WorkBuddy 这类窗口没有 AUMID 的注册应用
+                // （2026-10-19 现场：应用明明开着，却报"没有可见窗口"）。
+                let visibility =
+                    target_window_visibility(target).unwrap_or(WindowVisibility::EMPTY);
+                let by_exe = crate::registered_apps::resolve_registered_executable_path(target)
+                    .is_some_and(|path| !pids_for_executable_path(&path).is_empty());
+                (
+                    visibility,
+                    !pids_for_app_user_model_id(aumid).is_empty() || by_exe,
+                )
+            }
+            None => return unknown,
+        }
+    } else if let Some(app) = preset_app(target) {
+        // 与激活路径同一份口径（AUMID 合并）：打包应用的窗口按映像名看不到。
+        let visibility = target_window_visibility(target).unwrap_or(WindowVisibility::EMPTY);
+        (visibility, !pids_for_exe_names(&app.exe_names).is_empty())
+    } else if is_custom_path_target(target) {
+        let resolved = if target.to_ascii_lowercase().ends_with(".lnk") {
+            resolve_lnk(target)
+                .map(|shortcut| shortcut.exe_path)
+                .unwrap_or_else(|| target.to_owned())
+        } else {
+            target.to_owned()
+        };
+        (
+            window_visibility(WindowSelector::ExecutablePath(&resolved)),
+            !pids_for_executable_path(&resolved).is_empty(),
+        )
+    } else {
+        return unknown;
+    };
+    ApplicationReadiness {
+        running: visibility.visible + visibility.hidden > 0,
+        running_process,
+        visible_window: visibility.visible > 0,
+        known: true,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn application_readiness(_target: &str) -> ApplicationReadiness {
+    ApplicationReadiness {
+        running: false,
+        running_process: false,
+        visible_window: false,
+        known: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 应用身份（「打开应用」选择器的后端）
+//
+// 一条 OpenApp target 在历史版本里可能是预设 id、绝对路径、.lnk、
+// `shell:AppsFolder\…`（AUMID）或裸可执行文件名。选择器需要三件事：
+//   ① 把选中结果规范成稳定形态（`canonical_app_target`：预设 id / exe 路径 / AUMID）；
+//   ② 描述旧数据的状态与问题（`describe_app_target`：安装/可启动/可匹配/旧式/问题）；
+//   ③ 提供已安装应用目录（`list_launchable_apps`：预设 + AppsFolder 一次扫描）。
+// 判定逻辑与 OS 探测分离（`classify_app_target` 只读可注入的 `AppTargetFacts`），
+// 单元测试不依赖真机安装状态。
+// ---------------------------------------------------------------------------
+
+/// 应用目标形态（serde camelCase：preset | path | aumid | legacyName | invalid）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AppTargetKind {
+    Preset,
+    Path,
+    Aumid,
+    LegacyName,
+    Invalid,
+}
+
+/// 应用目标问题（serde snake_case；与前端 `AppTargetIssue` 契约一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTargetIssue {
+    Empty,
+    UnknownTarget,
+    PresetNotInstalled,
+    PathMissing,
+    AumidNotInstalled,
+    BareNameUnresolved,
+    LnkUnresolved,
+    NoExecutableName,
+    NonExecutableTarget,
+}
+
+/// 应用目标描述（`describe_app_target` / `canonical_app_target` / `describe_app_targets` 返回）。
+///
+/// - `input`：调用方给的原始字符串（界面显示"旧值"用）；
+/// - `target`：规范化后的写入形态（预设 id / exe 绝对路径 / `shell:AppsFolder\…`，
+///   解析失败时保留原样）；
+/// - `legacy`：`input` 与规范 `target` 不同，旧数据可通过"重新选择/一键修复"幂等升级；
+/// - `matchable`：能否派生 exe 名用于方案 `appTargets` 自动匹配（AUMID 无 exe、
+///   非 exe 脚本为 false）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppTargetInfo {
+    pub input: String,
+    pub target: String,
+    pub kind: AppTargetKind,
+    pub display_name: Option<String>,
+    pub executable_name: Option<String>,
+    pub installed: bool,
+    pub launchable: bool,
+    pub matchable: bool,
+    pub portable: bool,
+    pub legacy: bool,
+    pub issue: Option<AppTargetIssue>,
+}
+
+/// 已安装应用目录条目的来源（serde camelCase）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchableAppSource {
+    /// 预设表（`config/app-presets.json` 的可见条目）。
+    Preset,
+    /// 开始菜单注册的桌面程序（扫描时解析出了 exe 路径，target 存该路径）。
+    StartMenu,
+    /// AppsFolder 项（UWP/Store 或解析不出 exe 的注册项），target 按 AUMID 启动。
+    AppsFolder,
+}
+
+/// 已安装应用目录条目（`list_launchable_apps` 返回）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchableApp {
+    /// 稳定标识：预设为预设 id，其余为 AppsFolder 项标识（AUMID）。
+    pub app_id: String,
+    pub display_name: String,
+    /// 保存到配置的规范 target：预设 id / exe 绝对路径 / `shell:AppsFolder\…`。
+    pub target: String,
+    pub executable_name: Option<String>,
+    pub kind: AppTargetKind,
+    pub source: LaunchableAppSource,
+    pub installed: bool,
+    pub portable: bool,
+    pub matchable: bool,
+}
+
+/// 已安装应用目录结果。
+///
+/// `scanned=false` + `scan_error` 表示扫描失败（降级为只返回已安装预设）：
+/// token 为 `app_scan_failed` / `app_scan_busy` / `app_scan_timeout` / `unsupported`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchableAppsResult {
+    pub apps: Vec<LaunchableApp>,
+    pub scanned: bool,
+    pub scan_error: Option<String>,
+}
+
+/// 描述/规范化应用目标所需的平台探测结果。
+///
+/// Windows 包装层把注册表、Shell、文件系统的探测结果填进这里；判定逻辑
+/// （`classify_app_target`）只读它——单测可注入合成事实，不依赖真机安装状态。
+#[derive(Debug, Clone, Default)]
+struct AppTargetFacts {
+    /// 命中预设时该预设是否已安装。
+    preset_installed: bool,
+    /// AUMID 项在 AppsFolder 中是否存在（已安装）。
+    aumid_installed: bool,
+    /// AUMID 解析出的 exe 路径（UWP/Store 包通常没有）。
+    aumid_executable: Option<String>,
+    /// AUMID 的系统显示名（Shell 给不出时为空）。
+    aumid_display_name: Option<String>,
+    /// `.lnk` 解析结果（exe/参数/工作目录）。
+    shortcut: Option<ResolvedShortcut>,
+    /// 裸可执行文件名解析出的真实路径。
+    bare_path: Option<String>,
+    /// 路径目标（或 lnk 解析出的 exe）是否存在。
+    path_exists: bool,
+}
+
+/// 从 target 里取最后一段文件名（同时接受 `\` 与 `/` 两种分隔符）。
+fn target_file_name(target: &str) -> Option<&str> {
+    target.rsplit(['\\', '/']).find(|part| !part.is_empty())
+}
+
+/// 派生 exe 可执行文件名：只有 `.exe` 目标才返回（脚本/文档类不参与自动匹配）。
+fn executable_name_for_path(path: &str) -> Option<String> {
+    let name = target_file_name(path)?;
+    let (_, extension) = name.rsplit_once('.')?;
+    extension
+        .eq_ignore_ascii_case("exe")
+        .then(|| name.to_owned())
+}
+
+/// 路径目标的界面显示名（文件名去扩展名）。
+fn display_name_for_path(path: &str) -> Option<String> {
+    let name = target_file_name(path)?;
+    Some(match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
+        _ => name.to_owned(),
+    })
+}
+
+/// 是否为 `.lnk` 目标（扩展名不区分大小写）。
+fn is_lnk_target(target: &str) -> bool {
+    target.to_ascii_lowercase().ends_with(".lnk")
+}
+
+/// 按 exe 文件名反查预设（忽略大小写；`config/app-presets.json` 顺序即优先级）。
+fn preset_for_executable_name(exe_name: &str) -> Option<PresetApp> {
+    shengjian_domain::app_catalog::apps()
+        .into_iter()
+        .find(|app| {
+            app.exe_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(exe_name))
+        })
+}
+
+/// 构造预设目标的描述（`installed` 由平台探测给出）。
+fn preset_target_info(raw: &str, app: &PresetApp, installed: bool) -> AppTargetInfo {
+    AppTargetInfo {
+        input: raw.to_owned(),
+        target: app.id.to_owned(),
+        kind: AppTargetKind::Preset,
+        display_name: Some(app.name.to_owned()),
+        executable_name: app.exe_names.first().map(|name| name.clone()),
+        installed,
+        launchable: installed,
+        matchable: app.exe_names.first().is_some(),
+        portable: shengjian_domain::portable_macros::preset_is_portable(&app.id),
+        legacy: raw != app.id.as_str(),
+        issue: (!installed).then_some(AppTargetIssue::PresetNotInstalled),
+    }
+}
+
+/// 纯函数：按平台事实把一条 OpenApp target 归类并规范化。
+///
+/// 规范化优先级：预设 id → exe 名命中预设 `exe_names` → AUMID 原样 →
+/// `.lnk` 解析成 exe 路径（失败保留 lnk 并报 `lnk_unresolved`）→
+/// 其它可运行路径原样 → 裸名解析成真实路径（`legacy=true`）→ 空/未知 invalid。
+fn classify_app_target(raw: &str, facts: &AppTargetFacts) -> AppTargetInfo {
+    let input = raw.to_owned();
+    let trimmed = raw.trim();
+
+    // 1) 预设 id 精确命中（后端匹配大小写敏感，输出保持配置内精确大小写）。
+    if let Some(app) = preset_app(trimmed) {
+        return preset_target_info(raw, &app, facts.preset_installed);
+    }
+    // 2) 可执行文件命中预设 `exe_names`（忽略大小写）→ 存预设 id。
+    //    选择器给的是完整路径/裸 exe 名时归并到预设，默认聚焦、AUMID 合并、
+    //    便携导出与就绪判据才能全部生效。
+    if let Some(app) = target_file_name(trimmed).and_then(preset_for_executable_name) {
+        if facts.preset_installed {
+            return preset_target_info(raw, &app, true);
+        }
+        // 例外（2026-11-13）：预设探测不到、但用户给的路径/裸名确能解析成真实
+        // 文件（便携副本）时保留路径形态——存预设 id 会让启动链路按 exe_names
+        // 走 ShellExecuteW 而找不到该副本，用户"选了却打不开"。
+        let portable_copy = facts.path_exists || facts.bare_path.is_some();
+        if !portable_copy {
+            return preset_target_info(raw, &app, false);
+        }
+    }
+    // 3) AppsFolder AUMID：原样保留；能否自动匹配取决于能否解析出 exe。
+    if crate::registered_apps::is_registered_target(trimmed) {
+        let executable_name = facts
+            .aumid_executable
+            .as_deref()
+            .and_then(executable_name_for_path);
+        let installed = facts.aumid_installed;
+        let matchable = executable_name.is_some();
+        let issue = if !installed {
+            Some(AppTargetIssue::AumidNotInstalled)
+        } else if !matchable {
+            Some(AppTargetIssue::NoExecutableName)
+        } else {
+            None
+        };
+        return AppTargetInfo {
+            input,
+            target: trimmed.to_owned(),
+            kind: AppTargetKind::Aumid,
+            display_name: facts.aumid_display_name.clone(),
+            executable_name,
+            installed,
+            launchable: installed,
+            matchable,
+            portable: false,
+            legacy: raw != trimmed,
+            issue,
+        };
+    }
+    // 4) 自定义路径：`.lnk` 优先解析成目标 exe（启动链路本来就绕开 shell 的
+    //    异步 .lnk 链路）；解析失败不静默降级，带 `lnk_unresolved` 提示重选。
+    if is_custom_path_target(trimmed) {
+        if is_lnk_target(trimmed) {
+            if let Some(resolved) = facts
+                .shortcut
+                .as_ref()
+                .filter(|shortcut| !shortcut.exe_path.is_empty())
+            {
+                let target = resolved.exe_path.trim().to_owned();
+                let executable_name = executable_name_for_path(&target);
+                let installed = facts.path_exists;
+                let matchable = executable_name.is_some();
+                let legacy = raw != target;
+                let issue = if !installed {
+                    Some(AppTargetIssue::PathMissing)
+                } else if !matchable {
+                    Some(AppTargetIssue::NonExecutableTarget)
+                } else {
+                    None
+                };
+                return AppTargetInfo {
+                    input,
+                    display_name: display_name_for_path(&target),
+                    target,
+                    kind: AppTargetKind::Path,
+                    executable_name,
+                    installed,
+                    launchable: installed,
+                    matchable,
+                    portable: false,
+                    legacy,
+                    issue,
+                };
+            }
+            return AppTargetInfo {
+                input,
+                target: trimmed.to_owned(),
+                kind: AppTargetKind::Path,
+                display_name: display_name_for_path(trimmed),
+                executable_name: None,
+                installed: false,
+                launchable: false,
+                matchable: false,
+                portable: false,
+                legacy: raw != trimmed,
+                issue: Some(AppTargetIssue::LnkUnresolved),
+            };
+        }
+        let executable_name = executable_name_for_path(trimmed);
+        let installed = facts.path_exists;
+        let matchable = executable_name.is_some();
+        let issue = if !installed {
+            Some(AppTargetIssue::PathMissing)
+        } else if !matchable {
+            Some(AppTargetIssue::NonExecutableTarget)
+        } else {
+            None
+        };
+        return AppTargetInfo {
+            input,
+            target: trimmed.to_owned(),
+            kind: AppTargetKind::Path,
+            display_name: display_name_for_path(trimmed),
+            executable_name,
+            installed,
+            launchable: installed,
+            matchable,
+            portable: false,
+            legacy: raw != trimmed,
+            issue,
+        };
+    }
+    // 5) 裸可执行文件名（旧式 target）：能解析出真实路径就写路径并标 legacy；
+    //    解析不到保留原样并给 issue，界面提示"旧式目标，建议重新选择"。
+    if is_bare_executable_name(trimmed) {
+        if let Some(path) = facts.bare_path.as_deref() {
+            let target = path.trim().to_owned();
+            let executable_name = executable_name_for_path(&target);
+            let matchable = executable_name.is_some();
+            let legacy = raw != target;
+            return AppTargetInfo {
+                input,
+                display_name: display_name_for_path(&target),
+                target,
+                kind: AppTargetKind::LegacyName,
+                executable_name,
+                installed: true,
+                launchable: true,
+                matchable,
+                portable: false,
+                legacy,
+                issue: (!matchable).then_some(AppTargetIssue::NonExecutableTarget),
+            };
+        }
+        let executable_name = executable_name_for_path(trimmed);
+        let matchable = executable_name.is_some();
+        let issue = if is_lnk_target(trimmed) {
+            AppTargetIssue::LnkUnresolved
+        } else {
+            AppTargetIssue::BareNameUnresolved
+        };
+        return AppTargetInfo {
+            input,
+            target: trimmed.to_owned(),
+            kind: AppTargetKind::LegacyName,
+            display_name: display_name_for_path(trimmed),
+            executable_name,
+            installed: false,
+            launchable: false,
+            matchable,
+            portable: false,
+            legacy: raw != trimmed,
+            issue: Some(issue),
+        };
+    }
+    // 6) 空串 / 未知形态：不可解析，界面按"无效目标"处理。
+    let issue = if trimmed.is_empty() {
+        AppTargetIssue::Empty
+    } else {
+        AppTargetIssue::UnknownTarget
+    };
+    AppTargetInfo {
+        input,
+        target: trimmed.to_owned(),
+        kind: AppTargetKind::Invalid,
+        display_name: None,
+        executable_name: None,
+        installed: false,
+        launchable: false,
+        matchable: false,
+        portable: false,
+        legacy: false,
+        issue: Some(issue),
+    }
+}
+
+/// Windows 平台探测：填充 `AppTargetFacts`（注册表 / Shell / 文件系统）。
+#[cfg(windows)]
+fn probe_app_target_facts(
+    raw: &str,
+    shortcuts: Option<&[(String, std::path::PathBuf)]>,
+) -> AppTargetFacts {
+    let trimmed = raw.trim();
+    let mut facts = AppTargetFacts::default();
+    if trimmed.is_empty() {
+        return facts;
+    }
+    let preset = preset_app(trimmed)
+        .or_else(|| target_file_name(trimmed).and_then(preset_for_executable_name));
+    if let Some(app) = preset {
+        facts.preset_installed = preset_installed_lazy(&app, shortcuts);
+    }
+    if crate::registered_apps::is_registered_target(trimmed) {
+        if let Some(info) = crate::registered_apps::describe_registered_app(trimmed) {
+            facts.aumid_installed = true;
+            facts.aumid_executable = info.executable_path;
+            facts.aumid_display_name = info.display_name;
+        }
+    }
+    if is_custom_path_target(trimmed) && is_lnk_target(trimmed) {
+        facts.shortcut = resolve_lnk(trimmed);
+        facts.path_exists = facts
+            .shortcut
+            .as_ref()
+            .is_some_and(|shortcut| std::path::Path::new(&shortcut.exe_path).is_file());
+        return facts;
+    }
+    if is_custom_path_target(trimmed) {
+        facts.path_exists = std::path::Path::new(trimmed).is_file();
+        return facts;
+    }
+    if is_bare_executable_name(trimmed) {
+        facts.bare_path =
+            resolve_bare_executable(trimmed).map(|path| path.to_string_lossy().into_owned());
+    }
+    facts
+}
+
+/// 预设安装判定（批量描述时复用同一份开始菜单索引，避免每个 target 重扫）。
+#[cfg(windows)]
+fn preset_installed_lazy(
+    app: &PresetApp,
+    shortcuts: Option<&[(String, std::path::PathBuf)]>,
+) -> bool {
+    if app.always_installed || app.exe_names.iter().any(|exe| exe_resolvable(exe)) {
+        return true;
+    }
+    match shortcuts {
+        Some(shortcuts) => preset_installed(app, shortcuts),
+        // 没有现成索引时才扫一次开始菜单（单条 describe 的常见路径）。
+        None => preset_installed(app, &start_menu_shortcuts()),
+    }
+}
+
+/// 非 Windows 平台探测：无 Shell 集成，只按文件系统判断路径是否存在。
+#[cfg(not(windows))]
+fn probe_app_target_facts(
+    raw: &str,
+    _shortcuts: Option<&[(String, std::path::PathBuf)]>,
+) -> AppTargetFacts {
+    let trimmed = raw.trim();
+    let mut facts = AppTargetFacts::default();
+    if is_custom_path_target(trimmed) && !is_lnk_target(trimmed) {
+        facts.path_exists = std::path::Path::new(trimmed).is_file();
+    }
+    facts
+}
+
+/// 描述一条 OpenApp target：推断 kind、给出规范 target、安装/可启动/可匹配状态与问题。
+///
+/// 只读、不改配置：旧数据保持原样，界面据此显示徽标与"修复"入口。
+pub fn describe_app_target(target: &str) -> AppTargetInfo {
+    let facts = probe_app_target_facts(target, None);
+    classify_app_target(target, &facts)
+}
+
+/// 批量描述（选择器加载后一次性调用）：只扫一次开始菜单索引，避免逐条重复探测。
+pub fn describe_app_targets(targets: &[String]) -> Vec<AppTargetInfo> {
+    #[cfg(windows)]
+    let shortcuts = if targets.is_empty() {
+        Vec::new()
+    } else {
+        start_menu_shortcuts()
+    };
+    #[cfg(not(windows))]
+    let shortcuts: Vec<(String, std::path::PathBuf)> = Vec::new();
+    targets
+        .iter()
+        .map(|target| {
+            let facts = probe_app_target_facts(target, Some(&shortcuts));
+            classify_app_target(target, &facts)
+        })
+        .collect()
+}
+
+/// 规范化一条 OpenApp target（与 `describe_app_target` 共用同一实现）。
+///
+/// 选中结果据此写入配置：exe 命中预设 → 预设 id；AUMID 原样；`.lnk` →
+/// 解析后的 exe 绝对路径；裸名能解析 → 真实路径；其余保留原样并标 legacy/issue。
+pub fn canonical_app_target(target: &str) -> AppTargetInfo {
+    describe_app_target(target)
+}
+
+/// 从 target 派生方案 `appTargets` 用的 exe 名匹配键。
+///
+/// 不可派生（AUMID 无 exe、非 exe 脚本、无效目标）返回 `None`。
+pub fn app_match_key(target: &str) -> Option<String> {
+    let info = describe_app_target(target);
+    if info.matchable {
+        info.executable_name
+    } else {
+        None
+    }
+}
+
+/// 已安装应用目录缓存 TTL（60s；`refresh=true` 强制重扫）。
+const LAUNCHABLE_APPS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 进程内缓存（只缓存扫描成功的结果；失败不写缓存，便于界面点"重试"）。
+#[cfg(windows)]
+static LAUNCHABLE_APPS_CACHE: std::sync::Mutex<Option<(std::time::Instant, LaunchableAppsResult)>> =
+    std::sync::Mutex::new(None);
+
+/// 带 60s 进程内缓存的应用目录读取（注入时钟/扫描函数，便于单测覆盖缓存行为）。
+///
+/// 注意：`refresh=true` 只绕过读缓存，成功结果仍会写回缓存。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn list_launchable_apps_with_cache<F>(
+    cache: &std::sync::Mutex<Option<(std::time::Instant, LaunchableAppsResult)>>,
+    refresh: bool,
+    now: std::time::Instant,
+    scan: F,
+) -> LaunchableAppsResult
+where
+    F: FnOnce() -> LaunchableAppsResult,
+{
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_at, result)) = guard.as_ref() {
+                if now.saturating_duration_since(*cached_at) < LAUNCHABLE_APPS_TTL {
+                    return result.clone();
+                }
+            }
+        }
+    }
+    let scanned = scan();
+    if scanned.scan_error.is_none() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((now, scanned.clone()));
+        }
+    }
+    scanned
+}
+
+/// 已安装应用目录（已安装预设 + 开始菜单/AppsFolder 已安装应用）。
+///
+/// 预设按配置可见顺序在前；扫描结果与预设 `exe_names`/AUMID 命中的
+/// 条目归并到预设，同 exe 路径/AUMID 去重；扫描失败降级为只返回已安装预设 +
+/// `scanError` token，不 panic。
+pub fn list_launchable_apps(refresh: bool) -> LaunchableAppsResult {
+    #[cfg(windows)]
+    {
+        let started = std::time::Instant::now();
+        let result = list_launchable_apps_with_cache(
+            &LAUNCHABLE_APPS_CACHE,
+            refresh,
+            started,
+            windows_scan_launchable_apps,
+        );
+        crate::ble::gatt_note(format!(
+            "app_launcher action=list_launchable_apps phase=completed scanned={} apps={} scan_error={} elapsed_ms={}",
+            result.scanned,
+            result.apps.len(),
+            result.scan_error.as_deref().unwrap_or("none"),
+            started.elapsed().as_millis()
+        ));
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = refresh;
+        LaunchableAppsResult {
+            apps: Vec::new(),
+            scanned: false,
+            scan_error: Some("unsupported".to_owned()),
+        }
+    }
+}
+
+/// 扫描一次应用目录（预设安装态 + AppsFolder 一次枚举），失败时降级返回预设。
+#[cfg(windows)]
+fn windows_scan_launchable_apps() -> LaunchableAppsResult {
+    let started = std::time::Instant::now();
+    let presets = installed_preset_launchable_apps();
+    match crate::registered_apps::scan_registered_app_identities() {
+        Ok(scanned) => {
+            let preset_count = presets.len();
+            let scanned_count = scanned.len();
+            let apps = merge_launchable_apps(presets, scanned);
+            crate::ble::gatt_note(format!(
+                "app_launcher action=list_launchable_apps phase=scan_completed source=presets+appsfolder presets={preset_count} scanned={scanned_count} merged={} elapsed_ms={}",
+                apps.len(),
+                started.elapsed().as_millis()
+            ));
+            LaunchableAppsResult {
+                apps,
+                scanned: true,
+                scan_error: None,
+            }
+        }
+        Err(error) => {
+            crate::ble::gatt_note(format!(
+                "app_launcher action=list_launchable_apps phase=scan_failed error={} presets={} elapsed_ms={}",
+                error.token(),
+                presets.len(),
+                started.elapsed().as_millis()
+            ));
+            LaunchableAppsResult {
+                apps: presets,
+                scanned: false,
+                scan_error: Some(error.token().to_owned()),
+            }
+        }
+    }
+}
+
+/// 已安装预设（按 `config/app-presets.json` 的可见顺序；未安装项不出现在目录里）。
+#[cfg(windows)]
+fn installed_preset_launchable_apps() -> Vec<LaunchableApp> {
+    probe_preset_apps()
+        .into_iter()
+        .filter(|info| info.installed)
+        .filter_map(|info| preset_app(&info.id).map(|app| preset_launchable_app(&app)))
+        .collect()
+}
+
+/// 预设项 → 目录条目（target 存预设 id，便携标记取导出白名单）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn preset_launchable_app(app: &PresetApp) -> LaunchableApp {
+    LaunchableApp {
+        app_id: app.id.to_owned(),
+        display_name: app.name.to_owned(),
+        target: app.id.to_owned(),
+        executable_name: app.exe_names.first().map(|name| name.clone()),
+        kind: AppTargetKind::Preset,
+        source: LaunchableAppSource::Preset,
+        installed: true,
+        portable: shengjian_domain::portable_macros::preset_is_portable(&app.id),
+        matchable: app.exe_names.first().is_some(),
+    }
+}
+
+/// 合并预设与 AppsFolder 扫描结果（纯函数，便于单测去重/排序/归并）。
+///
+/// 规则：与已列出预设的 `exe_names` 命中的条目归并到预设（不再重复出现）；
+/// 与预设已登记的 AUMID 相同也归并；扫描结果之间按 exe 路径 / AUMID 去重；
+/// 解析出 exe 的桌面程序存 exe 绝对路径（source=StartMenu），否则存 AUMID
+/// （source=AppsFolder）；预设保持配置顺序在前，其余按名称排序。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn merge_launchable_apps(
+    preset_apps: Vec<LaunchableApp>,
+    scanned: Vec<crate::registered_apps::ScannedRegisteredApp>,
+) -> Vec<LaunchableApp> {
+    let mut reserved_exe_names: Vec<String> = Vec::new();
+    let mut reserved_aumids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for app in &preset_apps {
+        if let Some(preset) = preset_app(&app.app_id) {
+            reserved_exe_names.extend(
+                preset
+                    .exe_names
+                    .iter()
+                    .map(|name| name.to_ascii_lowercase()),
+            );
+        }
+        if let Some(aumid) = preset_aumid(&app.app_id) {
+            reserved_aumids.insert(
+                format!("{}{aumid}", crate::registered_apps::REGISTERED_PREFIX)
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    let mut seen_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_aumids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut extras: Vec<LaunchableApp> = Vec::new();
+    for entry in scanned {
+        let aumid_target = format!(
+            "{}{}",
+            crate::registered_apps::REGISTERED_PREFIX,
+            entry.app_user_model_id
+        );
+        let aumid_key = aumid_target.to_ascii_lowercase();
+        let executable_name = entry
+            .executable_path
+            .as_deref()
+            .and_then(executable_name_for_path);
+        // 与预设重复的条目归并到预设，避免列表里同一个应用出现两次。
+        if let Some(name) = &executable_name {
+            if reserved_exe_names
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+        }
+        if reserved_aumids.contains(&aumid_key) {
+            continue;
+        }
+        let path_target = entry
+            .executable_path
+            .as_deref()
+            .filter(|_| executable_name.is_some());
+        let (target, kind, source, matchable) = match path_target {
+            Some(path) => {
+                if !seen_paths.insert(path.to_ascii_lowercase()) {
+                    continue;
+                }
+                (
+                    path.to_owned(),
+                    AppTargetKind::Path,
+                    LaunchableAppSource::StartMenu,
+                    true,
+                )
+            }
+            None => {
+                if !seen_aumids.insert(aumid_key) {
+                    continue;
+                }
+                (
+                    aumid_target,
+                    AppTargetKind::Aumid,
+                    LaunchableAppSource::AppsFolder,
+                    false,
+                )
+            }
+        };
+        extras.push(LaunchableApp {
+            app_id: entry.app_user_model_id,
+            display_name: entry.name,
+            target,
+            executable_name,
+            kind,
+            source,
+            installed: true,
+            portable: false,
+            matchable,
+        });
+    }
+    extras.sort_by(|left, right| {
+        (left.display_name.to_lowercase(), left.target.to_lowercase()).cmp(&(
+            right.display_name.to_lowercase(),
+            right.target.to_lowercase(),
+        ))
+    });
+    let mut apps = preset_apps;
+    apps.extend(extras);
+    apps
+}
+
+#[cfg(test)]
+mod application_readiness_tests {
+    use super::*;
+
+    /// 无法解析的目标必须报 `known=false`（等待步骤按不可判定处理），
+    /// 而不是把"找不到窗口"当成"没就绪"。
+    #[test]
+    fn unknown_target_reports_unresolvable() {
+        let readiness = application_readiness("not-a-known-app-id");
+        assert!(!readiness.known);
+    }
+
+    /// 预设 id 可解析（是否运行取决于现场，至少判据可用）。
+    #[cfg(windows)]
+    #[test]
+    fn preset_target_is_resolvable() {
+        let readiness = application_readiness("notepad");
+        assert!(readiness.known);
+    }
+
+    /// 打包应用 AUMID：配置里登记项可用，未登记项不猜（2026-10-15 现场）。
+    #[test]
+    fn preset_aumid_table_is_explicit() {
+        assert_eq!(
+            preset_aumid("calc").as_deref(),
+            Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+        );
+        assert_eq!(
+            preset_aumid("chatgpt").as_deref(),
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App")
+        );
+        assert_eq!(preset_aumid("notepad"), None);
+        assert_eq!(preset_aumid("unknown-app"), None);
+    }
+
+    /// AUMID 口径的就绪判据可用：`shell:AppsFolder\…` 目标（注册应用路径）
+    /// 走同一套 `window_visibility`，是本机实测"唯一能看见计算器窗口"的口径。
+    #[cfg(windows)]
+    #[test]
+    fn aumid_selector_targets_are_resolvable() {
+        let readiness = application_readiness(
+            "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        );
+        assert!(readiness.known);
+    }
+
+    /// 网址白名单在打开前再挡一次（defense in depth）。
+    #[test]
+    fn web_url_rejects_non_http_schemes() {
+        assert!(open_web_url("file:///C:/Windows/System32/drivers/etc/hosts").is_err());
+        assert!(open_web_url("javascript:alert(1)").is_err());
+        assert!(open_web_url("https://user:pass@example.com").is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_uri_tests {
+    use super::*;
+
+    #[test]
+    fn open_uri_rejects_non_settings_targets_before_launching() {
+        // 只允许 ms-settings: 前缀（调用方只会传本仓库代码里的固定映射）；
+        // 其余目标在启动前就被拒绝，避免变成"打开任意 URI"的通用能力。
+        assert!(open_uri("https://example.com").is_err());
+        assert!(open_uri("file:///C:/Windows/System32").is_err());
+        assert!(open_uri("").is_err());
+    }
+}
+
+/// 原生文件选择器：选择自定义应用（.exe/.lnk）。
+/// 在短命 STA COM 线程内运行 IFileOpenDialog，避免占用调用方套间。
+#[cfg(windows)]
+pub fn pick_custom_app() -> Option<CustomAppPick> {
+    let handle = std::thread::Builder::new()
+        .name("shengjian-pick-app".to_owned())
+        .spawn(|| {
+            use windows::core::PCWSTR;
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+                COINIT_APARTMENTTHREADED,
+            };
+            use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+            use windows::Win32::UI::Shell::{
+                FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+                SIGDN_FILESYSPATH,
+            };
+
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                if hr.is_err() {
+                    return None;
+                }
+            }
+            let result = (|| -> Option<CustomAppPick> {
+                unsafe {
+                    let dialog: IFileOpenDialog =
+                        match CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
+                            Ok(dialog) => dialog,
+                            Err(_) => return None,
+                        };
+                    let title: Vec<u16> = "选择应用".encode_utf16().chain(Some(0)).collect();
+                    let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+                    let filter_spec: Vec<u16> =
+                        "*.exe;*.lnk".encode_utf16().chain(Some(0)).collect();
+                    let filter_name: Vec<u16> = "应用程序 (.exe, .lnk)"
+                        .encode_utf16()
+                        .chain(Some(0))
+                        .collect();
+                    let filters = [COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(filter_name.as_ptr()),
+                        pszSpec: PCWSTR(filter_spec.as_ptr()),
+                    }];
+                    let _ = dialog.SetFileTypes(&filters);
+                    let options = dialog.GetOptions().ok()?;
+                    let _ = dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+                    if dialog.Show(None).is_err() {
+                        return None; // 用户取消
+                    }
+                    let item = dialog.GetResult().ok()?;
+                    let path_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                    let path = path_pwstr.to_string().ok()?;
+                    CoTaskMemFree(Some(path_pwstr.0 as _));
+                    let name = std::path::Path::new(&path)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    Some(CustomAppPick { name, path })
+                }
+            })();
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+            result
+        })
+        .ok()?;
+    handle.join().ok().flatten()
+}
+
+#[cfg(not(windows))]
+pub fn pick_custom_app() -> Option<CustomAppPick> {
+    None
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn window_candidate_rejects_auxiliary_windows_from_real_apps() {
+        use super::win_impl::window_rejection_reason;
+
+        assert_eq!(
+            window_rejection_reason("crashpad_SessionEndWatcher", 136, 39, false, false, false),
+            Some("auxiliary_class")
+        );
+        assert_eq!(
+            window_rejection_reason("Base_PowerMessageWindow", 0, 0, false, false, false),
+            Some("auxiliary_class")
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_WidgetWin_0", 1920, 1019, false, false, false),
+            Some("auxiliary_class")
+        );
+        assert_eq!(
+            window_rejection_reason("Electron_NotifyIconHostWindow", 0, 0, false, false, false),
+            Some("auxiliary_class")
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_WidgetWin_1", 960, 720, false, false, true),
+            None
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_WidgetWin_1", 960, 720, false, false, false),
+            Some("untitled_chromium_window")
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_WidgetWin_1", 960, 720, true, false, true),
+            Some("owned")
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_WidgetWin_1", 960, 720, false, true, true),
+            Some("cloaked")
+        );
+        assert_eq!(
+            window_rejection_reason("UnknownWindow", 136, 39, false, false, false),
+            Some("small_or_unlaid_out")
+        );
+    }
+
+    /// 真机实测（2026-10-03）：应用在托盘隐藏时，`EnumWindows` 顺序里排在最前的
+    /// 不是主窗口，而是托盘图标消息窗口（`…TrayIconMessageWindowClass`，
+    /// 1920×1025、无 owner、非工具窗口、无内容）。它必须被判为辅助窗口，否则
+    /// 会被当作"已运行应用的主窗口"显示出来，得到一个盖住整屏、点不动的空白窗口。
+    #[cfg(windows)]
+    #[test]
+    fn window_candidate_rejects_tray_message_windows() {
+        use super::win_impl::window_rejection_reason;
+
+        assert_eq!(
+            window_rejection_reason(
+                "Qt51514AppTrayIconMessageWindowClass",
+                1920,
+                1025,
+                false,
+                false,
+                true
+            ),
+            Some("auxiliary_class")
+        );
+        assert_eq!(
+            window_rejection_reason(
+                "DisplayICC_SystemMessageWindow",
+                135,
+                37,
+                false,
+                false,
+                false
+            ),
+            Some("auxiliary_class")
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_SystemMessageWindow", 135, 37, false, false, false),
+            Some("auxiliary_class")
+        );
+        // 负例：同进程的真正主窗口类不能被误伤，否则托盘唤回会找不到窗口。
+        assert_eq!(
+            window_rejection_reason("Qt51514QWindowIcon", 1134, 865, false, false, true),
+            None
+        );
+        assert_eq!(
+            window_rejection_reason("Chrome_WidgetWin_1", 1513, 1180, false, false, true),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn running_window_disposition_prefers_app_owned_opening_for_hidden_windows() {
+        use super::*;
+        // 已有可见窗口、没有更大的隐藏窗口：直接激活（原有行为，Word/WPS 等）。
+        assert_eq!(
+            running_window_disposition(1, 900_000, 0, 0),
+            RunningWindowDisposition::ActivateVisible
+        );
+        assert_eq!(
+            running_window_disposition(2, 900_000, 3, 500_000),
+            RunningWindowDisposition::ActivateVisible
+        );
+        // 只有隐藏窗口（收在托盘）：交给应用自己打开——直接 ShowWindow 会让应用
+        // 内部状态与窗口状态脱节，客户端区点击不进入应用（2026-10-03 真机）。
+        assert_eq!(
+            running_window_disposition(0, 0, 1, 900_000),
+            RunningWindowDisposition::DelegateToApp
+        );
+        // 主窗口隐藏、只剩登录/入口小窗口可见（真机实测：应用最小化）：仍按"主窗口隐藏"处理，
+        // 否则点出来的是那个小窗口，不是用户要的主窗口。
+        assert_eq!(
+            running_window_disposition(1, 114_000, 1, 942_000),
+            RunningWindowDisposition::DelegateToApp
+        );
+        // 没有窗口：按未运行处理，走启动路径。
+        assert_eq!(
+            running_window_disposition(0, 0, 0, 0),
+            RunningWindowDisposition::StartFresh
+        );
+    }
+
+    /// "托盘图标路线失败后按应用入口重新拉起"的产品口径：`relaunchWhenHidden` 漏写时
+    /// 取 serde 缺省值 `false`，会悄悄关掉这步兜底。内置预设一律保持开启；要关掉的
+    /// 预设必须有真机实证（重新拉起会**新起一个进程并弹出 295×387 的登录/入口小窗**，
+    /// 主窗口保持隐藏、用户看到的就是"又打开一个登录界面"——2026-10-03 与 2026-10-18）。
+    #[test]
+    #[cfg(windows)]
+    fn hidden_relaunch_stays_enabled_for_every_bundled_preset() {
+        let apps = shengjian_domain::app_catalog::apps();
+        assert!(!apps.is_empty());
+        for app in apps {
+            assert!(
+                app.relaunch_when_hidden,
+                "{} 没有重新拉起会弹登录小窗的真机实证，必须保持重新拉起兜底",
+                app.id
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_must_be_the_selected_window() {
+        assert!(super::win_impl::foreground_matches_window(42, 42));
+        assert!(!super::win_impl::foreground_matches_window(42, 43));
+    }
+
+    #[test]
+    fn executable_identity_normalizes_windows_path_forms() {
+        assert!(process_image_matches_target(
+            r"\\?\C:\Program Files\Example\Example.exe",
+            r"c:/program files/example/example.exe"
+        ));
+        assert!(!process_image_matches_target(
+            r"C:\Program Files\Example\Example.exe",
+            r"C:\Other\Example.exe"
+        ));
+    }
+
+    #[test]
+    fn foreground_activation_retries_when_api_only_flashes_taskbar() {
+        let mut unlock_flags = Vec::new();
+        let mut attempts = vec![
+            ForegroundAttempt {
+                set_foreground_ok: true,
+                target_is_foreground: false,
+                alt_unlock_submitted: false,
+            },
+            ForegroundAttempt {
+                set_foreground_ok: true,
+                target_is_foreground: true,
+                alt_unlock_submitted: true,
+            },
+        ]
+        .into_iter();
+
+        let outcome = drive_foreground_activation(|use_alt_unlock| {
+            unlock_flags.push(use_alt_unlock);
+            attempts
+                .next()
+                .expect("unexpected extra activation attempt")
+        });
+
+        assert_eq!(unlock_flags, [false, true]);
+        assert!(outcome.activated);
+        assert_eq!(outcome.attempt_count, 2);
+        assert!(outcome.alt_unlock_submitted);
+    }
+
+    #[test]
+    fn foreground_activation_does_not_trust_api_return_without_readback() {
+        let outcome = drive_foreground_activation(|use_alt_unlock| ForegroundAttempt {
+            set_foreground_ok: true,
+            target_is_foreground: false,
+            alt_unlock_submitted: use_alt_unlock,
+        });
+
+        assert!(!outcome.activated);
+        assert_eq!(outcome.attempt_count, 2);
+        assert!(outcome.alt_unlock_submitted);
+    }
+
+    /// Windows 可能异步完成前台切换：单次读回失败不等于置前失败，必须有界复核；
+    /// 但复核次数固定，读回始终失败时要尽早返回，不能把启动路径拖住。
+    #[test]
+    fn foreground_readback_rechecks_before_giving_up() {
+        let mut reads = 0;
+        let mut waits = 0;
+        let activated = readback_with_recheck(
+            || {
+                reads += 1;
+                reads >= 2
+            },
+            || waits += 1,
+            2,
+        );
+        assert!(activated, "第二次读回成功必须被判为已置前");
+        assert_eq!(reads, 2);
+        assert_eq!(waits, 1, "首次失败后必须等待一次再读回");
+
+        let mut waits = 0;
+        let activated = readback_with_recheck(|| false, || waits += 1, 2);
+        assert!(!activated);
+        assert_eq!(waits, 2, "复核次数必须封顶");
+
+        let mut waits = 0;
+        assert!(readback_with_recheck(|| true, || waits += 1, 2));
+        assert_eq!(waits, 0, "首次读回即成功时不得引入额外等待");
+    }
+
+    /// Windows 桌面实测（默认忽略）：先手动让记事本保持运行、再把其他应用切到
+    /// 前台，随后运行本测试。成功必须来自 `GetForegroundWindow` 的目标进程读回，
+    /// 不能只看 SetForegroundWindow/ShellExecute 返回值。
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "会真实把已运行的记事本切到前台"]
+    fn running_notepad_reaches_observed_foreground() {
+        assert!(
+            matches!(
+                activate_running(&["notepad.exe".to_owned()]),
+                RunningActivation::Activated(_)
+            ),
+            "请先启动记事本并让另一个应用处于前台"
+        );
+    }
+
+    /// 子进程锁持有器。普通测试运行时立即返回；仅由下面的忽略探针通过环境变量
+    /// 启动。独立进程是必要条件——同进程既持有前台又调用 SetForegroundWindow
+    /// 会天然获准，无法覆盖用户报告的后台进程场景。
+    #[test]
+    #[cfg(windows)]
+    fn foreground_lock_holder_process() {
+        if std::env::var("SHENGJIAN_FOREGROUND_LOCK_HOLDER").as_deref() != Ok("1") {
+            return;
+        }
+        use std::io::{Read, Write};
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetForegroundWindow, LockSetForegroundWindow, MessageBoxW, PostMessageW,
+            SetForegroundWindow, LSFW_LOCK, MB_OK, WM_CLOSE,
+        };
+
+        let title = format!("Shengjian foreground lock probe {}", std::process::id());
+        let thread_title = title.clone();
+        let dialog = std::thread::spawn(move || {
+            let title: Vec<u16> = thread_title.encode_utf16().chain(Some(0)).collect();
+            let message: Vec<u16> = "Shengjian foreground activation probe"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    PCWSTR(message.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    MB_OK,
+                );
+            }
+        });
+        let wide_title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let mut found = None;
+        for _ in 0..100 {
+            if let Ok(hwnd) = unsafe { FindWindowW(None, PCWSTR(wide_title.as_ptr())) } {
+                if !hwnd.0.is_null() {
+                    found = Some(hwnd);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let hwnd = found.expect("测试消息框未创建");
+
+        for _ in 0..10 {
+            let _ = with_alt_foreground_unlock(|| unsafe { SetForegroundWindow(hwnd).as_bool() });
+            if unsafe { GetForegroundWindow() } == hwnd {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+        assert!(unsafe { LockSetForegroundWindow(LSFW_LOCK) }.is_ok());
+
+        let port: u16 = std::env::var("SHENGJIAN_FOREGROUND_LOCK_PORT")
+            .expect("缺少锁探针端口")
+            .parse()
+            .expect("锁探针端口无效");
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("无法连接锁探针父进程");
+        stream.write_all(&[1]).expect("无法发送锁就绪信号");
+        let mut stop = [0u8; 1];
+        stream.read_exact(&mut stop).expect("无法读取锁停止信号");
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let _ = dialog.join();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_foreground_lock<T>(operation: impl FnOnce() -> T) -> T {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("无法创建锁探针监听器");
+        let port = listener.local_addr().expect("无法读取锁探针端口").port();
+        let mut child = Command::new(std::env::current_exe().expect("无法读取测试程序路径"))
+            .args([
+                "--exact",
+                "app_launcher::tests::foreground_lock_holder_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SHENGJIAN_FOREGROUND_LOCK_HOLDER", "1")
+            .env("SHENGJIAN_FOREGROUND_LOCK_PORT", port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("无法启动锁探针子进程");
+
+        listener
+            .set_nonblocking(true)
+            .expect("无法设置锁探针非阻塞监听");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut connected = None;
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok(connection) => {
+                    connected = Some(connection);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child.try_wait().expect("无法读取锁探针子进程状态")
+                    {
+                        panic!("锁探针子进程在连接前退出：{status}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("锁探针监听失败：{error}"),
+            }
+        }
+        let Some((mut stream, _)) = connected else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("锁探针子进程未在 3 秒内连接");
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .expect("无法设置锁探针读取超时");
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(3)))
+            .expect("无法设置锁探针写入超时");
+        let mut ready = [0u8; 1];
+        stream.read_exact(&mut ready).expect("无法读取锁就绪信号");
+        let result = operation();
+        stream.write_all(&[1]).expect("无法发送锁停止信号");
+        let child_status = child.wait().expect("无法等待锁探针子进程");
+
+        assert!(child_status.success(), "锁探针子进程失败");
+        result
+    }
+
+    /// 强制 foreground lock 的 Windows 探针：独立子进程持有前台锁，父测试进程
+    /// 从后台调用产品路径。必须观察到第一次被拒绝、成对 Alt 解锁、第二次读回成功。
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "会显示短暂测试消息框并把已运行的记事本切到前台"]
+    fn foreground_lock_retry_reaches_observed_notepad() {
+        let activation = with_foreground_lock(|| activate_running(&["notepad.exe".to_owned()]));
+        let RunningActivation::Activated(outcome) = activation else {
+            panic!("foreground lock 后的 Alt 解锁重试未激活记事本：{activation:?}");
+        };
+        assert_eq!(outcome.attempt_count, 2, "必须实际走到第二次尝试");
+        assert!(outcome.alt_unlock_submitted, "第二次尝试必须成对提交 Alt");
+    }
+
+    #[test]
+    fn preset_ids_are_unique_and_nonempty() {
+        let apps = shengjian_domain::app_catalog::apps();
+        let mut ids: Vec<&str> = apps.iter().map(|app| app.id.as_str()).collect();
+        ids.sort_unstable();
+        let count = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "预设应用 id 必须唯一");
+        assert!(!ids.is_empty());
+        for app in &apps {
+            assert!(!app.name.is_empty());
+            assert!(!app.exe_names.is_empty());
+        }
+    }
+
+    #[test]
+    fn preset_app_lookup_rejects_unknown() {
+        assert!(preset_app("chrome").is_some());
+        assert!(preset_app("nonexistent-app").is_none());
+        // 2026-10-22 用户要求：Edge 不再作为默认预设展示；
+        // 配置里仍保留 hidden 条目（便携映射 / 旧数据可解析）。
+        assert!(preset_app("edge").is_some_and(|app| app.hidden));
+    }
+
+    /// 2026-10-23 用户定稿的 9 个默认预设：顺序与展示名必须一致。
+    #[test]
+    fn preset_focus_click_design_covers_netease_only() {
+        assert_eq!(
+            preset_focus_click_design("netease_music"),
+            Some((410.0, 37.0))
+        );
+        assert_eq!(preset_focus_click_design("chrome"), None);
+        assert_eq!(preset_focus_click_design("notepad"), None);
+    }
+
+    #[test]
+    fn catalog_visible_presets_keep_expected_order() {
+        let expected = [
+            ("shengjian", "遥控器 声键"),
+            ("netease_music", "网易云音乐"),
+            ("chrome", "Chrome 浏览器"),
+            ("chatgpt", "ChatGPT"),
+            ("workbuddy", "WorkBuddy"),
+            ("dimagent", "DimAgent"),
+            ("vokie", "Vokie"),
+            ("notepad", "记事本"),
+            ("qq", "QQ"),
+        ];
+        let visible = shengjian_domain::app_catalog::visible_apps();
+        assert_eq!(visible.len(), expected.len());
+        for (index, (id, name)) in expected.iter().enumerate() {
+            assert_eq!(visible[index].id, *id, "默认预设顺序");
+            assert_eq!(visible[index].name, *name, "{id} 的展示名");
+        }
+        // 常装在自定义目录的应用仍须有开始菜单兜底探测。
+        for id in ["chatgpt", "workbuddy", "dimagent", "vokie", "qq"] {
+            let app = preset_app(id).expect("预设");
+            assert!(
+                !app.shortcut_names.is_empty(),
+                "{id} 需要开始菜单快捷方式兜底探测"
+            );
+        }
+    }
+
+    /// 旧版本的预设保留可执行解析，但不进入默认列表（已有映射不失效）。
+    #[test]
+    fn legacy_presets_stay_resolvable_but_hidden() {
+        let visible_ids: Vec<String> = shengjian_domain::app_catalog::visible_apps()
+            .into_iter()
+            .map(|app| app.id)
+            .collect();
+        for id in ["calc", "explorer", "vscode", "cursor", "feishu", "hermes"] {
+            let app = shengjian_domain::app_catalog::preset(id)
+                .unwrap_or_else(|| panic!("{id} 旧目标应仍可解析"));
+            assert!(app.hidden, "{id} 应标记为配置隐藏项");
+            assert!(
+                !visible_ids.iter().any(|visible| visible == id),
+                "{id} 不应出现在默认列表"
+            );
+            assert!(preset_app(id).is_some(), "{id} 旧目标应仍可解析");
+        }
+    }
+
+    /// 安装候选路径模板展开：正常变量、整串变量与缺失变量。
+    #[test]
+    #[cfg(windows)]
+    fn install_path_templates_expand_environment_variables() {
+        let expanded = expand_install_path("%SystemRoot%\\System32\\notepad.exe")
+            .expect("SystemRoot 应可展开");
+        assert!(expanded.is_file(), "展开结果应指向真实文件：{expanded:?}");
+        assert!(expand_install_path("%SystemRoot%").is_some());
+        assert!(
+            expand_install_path("%SHENGJIAN_MISSING_VAR_PROBE%\\app.exe").is_none(),
+            "变量缺失必须返回 None，不能留下字面量路径"
+        );
+    }
+
+    /// 开始菜单索引：识别 .lnk（大小写不敏感）、递归子目录、忽略其他文件。
+    #[test]
+    #[cfg(windows)]
+    fn start_menu_index_collects_lnk_names() {
+        let root = std::env::temp_dir().join("shengjian-start-menu-index-probe");
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("Tools");
+        std::fs::create_dir_all(&nested).expect("创建探测目录");
+        std::fs::write(root.join("readme.txt"), b"x").expect("写入无关文件");
+        std::fs::write(root.join("Hermes.LNK"), b"x").expect("写入快捷方式");
+        std::fs::write(nested.join("Visual Studio Code.lnk"), b"x").expect("写入嵌套快捷方式");
+        let mut out = Vec::new();
+        collect_start_menu_shortcuts(&root, &mut out);
+        let stems: Vec<&str> = out.iter().map(|(stem, _)| stem.as_str()).collect();
+        assert!(stems.contains(&"hermes"), "扩展名大小写不敏感：{stems:?}");
+        assert!(
+            stems.contains(&"visual studio code"),
+            "应递归子目录：{stems:?}"
+        );
+        assert_eq!(out.len(), 2, "非 .lnk 文件不应入索引");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_executable_name_resolves_preset_and_custom_path() {
+        assert_eq!(
+            target_executable_name("netease_music").as_deref(),
+            Some("cloudmusic.exe")
+        );
+        assert_eq!(
+            target_executable_name(r"C:\Apps\Vokie\Vokie.exe").as_deref(),
+            Some("Vokie.exe")
+        );
+    }
+
+    /// 候选路径存在时启动目标直接取完整路径（自定义安装目录的关键路径）。
+    #[test]
+    #[cfg(windows)]
+    fn preset_launch_target_prefers_existing_install_path() {
+        let probe = std::env::temp_dir().join("shengjian-preset-install-path-probe.exe");
+        std::fs::write(&probe, b"x").expect("创建探测文件");
+        let app = PresetApp {
+            id: "probe".to_owned(),
+            name: "probe".to_owned(),
+            exe_names: vec!["probe.exe".to_owned()],
+            install_paths: vec!["%TEMP%\\shengjian-preset-install-path-probe.exe".to_owned()],
+            shortcut_names: Vec::new(),
+            relaunch_when_hidden: true,
+            hidden: false,
+            self_app: false,
+            always_installed: false,
+            aumid: None,
+            focus: None,
+            portable_bundle: None,
+        };
+        let target = preset_launch_target(&app, &[]).expect("候选路径应命中");
+        assert_eq!(target.source, "install_path");
+        assert!(target
+            .exe_path
+            .to_lowercase()
+            .ends_with("shengjian-preset-install-path-probe.exe"));
+        let _ = std::fs::remove_file(&probe);
+    }
+
+    /// 开始菜单快捷方式：名称命中且目标 exe 名匹配才可用；同名快捷方式
+    /// 指向别的程序时必须拒绝，避免把未安装误报成已安装。
+    #[test]
+    #[cfg(windows)]
+    fn preset_launch_target_resolves_matching_shortcut_only() {
+        let dir = std::env::temp_dir().join("shengjian-preset-shortcut-probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建探测目录");
+        let target_exe = dir.join("Hermes.exe");
+        std::fs::write(&target_exe, b"x").expect("创建目标 exe 占位文件");
+        let lnk = dir.join("Hermes.lnk");
+        assert!(
+            create_test_shortcut(&lnk, &target_exe.to_string_lossy(), "", ""),
+            "创建探测快捷方式失败"
+        );
+
+        let app = PresetApp {
+            id: "shortcut-probe".to_owned(),
+            name: "shortcut-probe".to_owned(),
+            exe_names: vec!["Hermes.exe".to_owned()],
+            install_paths: Vec::new(),
+            shortcut_names: vec!["Hermes".to_owned()],
+            relaunch_when_hidden: true,
+            hidden: false,
+            self_app: false,
+            always_installed: false,
+            aumid: None,
+            focus: None,
+            portable_bundle: None,
+        };
+        let index = vec![("hermes".to_owned(), lnk.clone())];
+        let target = preset_launch_target(&app, &index).expect("快捷方式应命中");
+        assert_eq!(target.source, "start_menu_shortcut");
+        assert!(target.exe_path.to_lowercase().ends_with("hermes.exe"));
+
+        // 同名快捷方式指向不匹配的 exe：拒绝。
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("创建子目录");
+        let other_exe = sub.join("Other.exe");
+        std::fs::write(&other_exe, b"x").expect("创建无关 exe 占位文件");
+        let other_lnk = sub.join("Hermes.lnk");
+        assert!(create_test_shortcut(
+            &other_lnk,
+            &other_exe.to_string_lossy(),
+            "",
+            ""
+        ));
+        let index = vec![("hermes".to_owned(), other_lnk)];
+        assert!(
+            preset_launch_target(&app, &index).is_none(),
+            "目标 exe 与 exe_names 不匹配必须拒绝"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 探测结果一致性：probe 判定已安装的预设（自身除外）必须能给出
+    /// System32/App Paths、候选路径/开始菜单，或 AppsFolder AUMID 启动位置——
+    /// 否则 UI 会展示一个点了打不开的芯片。
+    #[test]
+    #[cfg(windows)]
+    fn installed_preset_apps_expose_launch_targets() {
+        let shortcuts = start_menu_shortcuts();
+        for info in probe_preset_apps() {
+            if !info.installed {
+                continue;
+            }
+            let app = preset_app(&info.id).expect("probe 只返回预设表内的条目");
+            if app.self_app {
+                continue;
+            }
+            assert!(
+                app.exe_names.iter().any(|exe| exe_resolvable(exe))
+                    || preset_launch_target(&app, &shortcuts).is_some()
+                    || preset_aumid(&app.id).is_some_and(|aumid| {
+                        crate::registered_apps::registered_target_is_installed(&aumid)
+                    }),
+                "{} 判定已安装却没有可用的启动位置",
+                info.id
+            );
+        }
+    }
+
+    /// 在测试里创建指向指定 exe 的 .lnk（真机 COM 链路，与
+    /// `lnk_resolution_round_trips` 同一套 IShellLinkW + IPersistFile）。
+    #[cfg(windows)]
+    fn create_test_shortcut(
+        lnk: &std::path::Path,
+        target: &str,
+        arguments: &str,
+        working_dir: &str,
+    ) -> bool {
+        let lnk = lnk.to_path_buf();
+        let target = target.to_owned();
+        let arguments = arguments.to_owned();
+        let working_dir = working_dir.to_owned();
+        std::thread::Builder::new()
+            .name("shengjian-test-lnk-create".to_owned())
+            .spawn(move || {
+                use windows::core::{Interface, PCWSTR};
+                use windows::Win32::System::Com::IPersistFile;
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_APARTMENTTHREADED,
+                };
+                use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+                unsafe {
+                    if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                        return false;
+                    }
+                }
+                let ok = (|| unsafe {
+                    let link: IShellLinkW =
+                        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+                    let wide =
+                        |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+                    let target_wide = wide(&target);
+                    link.SetPath(PCWSTR(target_wide.as_ptr())).ok()?;
+                    let args_wide = wide(&arguments);
+                    link.SetArguments(PCWSTR(args_wide.as_ptr())).ok()?;
+                    let dir_wide = wide(&working_dir);
+                    link.SetWorkingDirectory(PCWSTR(dir_wide.as_ptr())).ok()?;
+                    let persist: IPersistFile = link.cast().ok()?;
+                    let lnk_wide = wide(&lnk.to_string_lossy());
+                    persist.Save(PCWSTR(lnk_wide.as_ptr()), true).ok()?;
+                    Some(())
+                })()
+                .is_some();
+                unsafe {
+                    CoUninitialize();
+                }
+                ok
+            })
+            .expect("spawn create thread failed")
+            .join()
+            .expect("create thread panicked")
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn custom_path_targets_are_recognized() {
+        assert!(is_custom_path_target(r"C:\Apps\Tool.exe"));
+        assert!(is_custom_path_target(r"C:\Apps\快捷方式.lnk"));
+        assert!(is_custom_path_target(r"C:\Apps\run.bat"));
+        assert!(is_custom_path_target("D:/dir/tool.cmd"));
+        assert!(is_custom_path_target("D:/dir/site.url"));
+        assert!(is_custom_path_target("D:/dir/app.exe"));
+        assert!(!is_custom_path_target("chrome"), "预设 id 不是路径");
+        assert!(
+            !is_custom_path_target(r"C:\Apps\readme.txt"),
+            "不支持的扩展名"
+        );
+        assert!(!is_custom_path_target("CAppsapp.exe"), "不含路径分隔符");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn bare_executable_names_are_recognized() {
+        assert!(is_bare_executable_name("notepad.exe"));
+        assert!(is_bare_executable_name("shengjian-desktop.exe"));
+        assert!(is_bare_executable_name("TOOL.EXE"));
+        assert!(is_bare_executable_name("run.bat"));
+        assert!(
+            !is_bare_executable_name("chrome"),
+            "预设 id 不是可执行文件名"
+        );
+        assert!(
+            !is_bare_executable_name(r"C:\Apps\Tool.exe"),
+            "带路径不算裸名"
+        );
+        assert!(!is_bare_executable_name("readme.txt"), "不支持的扩展名");
+    }
+
+    /// 裸文件名解析：PATH 里能直接找到的命令应解析出存在的绝对路径。
+    #[test]
+    #[cfg(windows)]
+    fn resolve_bare_executable_finds_path_command() {
+        let resolved = resolve_bare_executable("cmd.exe").expect("cmd.exe 应在 PATH 中");
+        assert!(resolved.is_file(), "解析结果应是存在的文件：{resolved:?}");
+        assert!(resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn resolve_bare_executable_returns_none_for_missing_name() {
+        assert!(resolve_bare_executable("definitely-not-a-real-app-xyz.exe").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn activate_or_launch_rejects_unknown_non_path() {
+        let result = activate_or_launch("nonexistent-app");
+        assert!(result.is_err(), "未知预设 id 应报错");
+    }
+
+    /// .lnk 解析往返：COM 创建临时快捷方式（指向记事本，带参数与工作
+    /// 目录）→ resolve_lnk 解析 → 断言三元组一致。
+    #[test]
+    #[cfg(windows)]
+    fn lnk_resolution_round_trips() {
+        let notepad = {
+            let root = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            root.join("System32").join("notepad.exe")
+        };
+        if !notepad.exists() {
+            // 裁剪系统可能无记事本：跳过而非失败（探测行为=按机器如实报告）。
+            return;
+        }
+        let lnk_path = std::env::temp_dir().join("shengjian-lnk-roundtrip-test.lnk");
+        let lnk = lnk_path.to_string_lossy().to_string();
+        let created = std::thread::Builder::new()
+            .name("shengjian-lnk-create".to_owned())
+            .spawn(move || {
+                use windows::core::{Interface, PCWSTR};
+                use windows::Win32::System::Com::IPersistFile;
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_APARTMENTTHREADED,
+                };
+                use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+                unsafe {
+                    if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                        return false;
+                    }
+                }
+                let ok = (|| unsafe {
+                    let link: IShellLinkW =
+                        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+                    let target: Vec<u16> = notepad
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(Some(0))
+                        .collect();
+                    link.SetPath(PCWSTR(target.as_ptr())).ok()?;
+                    let args: Vec<u16> = "/k test".encode_utf16().chain(Some(0)).collect();
+                    link.SetArguments(PCWSTR(args.as_ptr())).ok()?;
+                    let dir: Vec<u16> = r"C:\Windows".encode_utf16().chain(Some(0)).collect();
+                    link.SetWorkingDirectory(PCWSTR(dir.as_ptr())).ok()?;
+                    let persist: IPersistFile = link.cast().ok()?;
+                    let lnk_wide: Vec<u16> = lnk.encode_utf16().chain(Some(0)).collect();
+                    persist.Save(PCWSTR(lnk_wide.as_ptr()), true).ok()?;
+                    Some(())
+                })()
+                .is_some();
+                unsafe {
+                    CoUninitialize();
+                }
+                ok
+            })
+            .expect("spawn create thread failed")
+            .join()
+            .expect("create thread panicked");
+        assert!(created, "创建测试快捷方式失败");
+
+        let resolved = resolve_lnk(&lnk_path.to_string_lossy());
+        let _ = std::fs::remove_file(&lnk_path);
+        let resolved = resolved.expect("解析测试快捷方式失败");
+        assert!(
+            resolved
+                .exe_path
+                .to_ascii_lowercase()
+                .contains("notepad.exe"),
+            "解析出的目标应为记事本，实际：{}",
+            resolved.exe_path
+        );
+        assert_eq!(resolved.arguments, "/k test");
+        assert!(
+            resolved
+                .working_dir
+                .to_ascii_lowercase()
+                .contains("windows"),
+            "解析出的工作目录应包含 Windows，实际：{}",
+            resolved.working_dir
+        );
+    }
+
+    /// 本机现场核对（2026-10-22）：WorkBuddy / ChatGPT 已安装时应出现在列表，
+    /// Edge 已从默认预设移除。依赖本机安装状态，不参与 CI。
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "depends on this machine's installed WorkBuddy and ChatGPT"]
+    fn local_preset_probe_matches_requested_apps() {
+        let apps = probe_preset_apps();
+        let installed = |id: &str| apps.iter().any(|app| app.id == id && app.installed);
+        assert!(installed("workbuddy"), "WorkBuddy 应按已安装展示");
+        assert!(installed("chatgpt"), "ChatGPT 应按已安装展示");
+        for hidden in [
+            "calc", "explorer", "vscode", "cursor", "feishu", "hermes", "edge",
+        ] {
+            assert!(
+                !apps.iter().any(|app| app.id == hidden),
+                "{hidden} 不应出现在默认预设列表"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shengjian_preset_is_always_installed() {
+        let apps = probe_preset_apps();
+        let shengjian = apps
+            .iter()
+            .find(|app| app.id == "shengjian")
+            .expect("遥控器自身应在预设表首位");
+        assert!(shengjian.installed, "遥控器自身恒为已安装");
+        assert_eq!(apps[0].id, "shengjian", "对齐 Mac：自身排首位");
+    }
+
+    /// COM 文件对话框管线（创建+标题+过滤器+选项）可用性探针；
+    /// Show 的交互行为由真机 UI 验证，此处验证 COM 对象链路本身。
+    #[test]
+    #[cfg(windows)]
+    fn file_dialog_com_pipeline_is_usable() {
+        let ok = std::thread::Builder::new()
+            .name("shengjian-dialog-probe".to_owned())
+            .spawn(|| {
+                use windows::core::PCWSTR;
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_APARTMENTTHREADED,
+                };
+                use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+                use windows::Win32::UI::Shell::{
+                    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+                };
+
+                unsafe {
+                    if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                        return false;
+                    }
+                }
+                let usable = (|| unsafe {
+                    let dialog: IFileOpenDialog =
+                        CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+                    let title: Vec<u16> = "测试".encode_utf16().chain(Some(0)).collect();
+                    dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+                    let spec: Vec<u16> = "*.exe;*.lnk".encode_utf16().chain(Some(0)).collect();
+                    let name: Vec<u16> = "应用".encode_utf16().chain(Some(0)).collect();
+                    let filters = [COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(name.as_ptr()),
+                        pszSpec: PCWSTR(spec.as_ptr()),
+                    }];
+                    dialog.SetFileTypes(&filters).ok()?;
+                    dialog
+                        .SetOptions(
+                            dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+                        )
+                        .ok()?;
+                    Some(())
+                })()
+                .is_some();
+                unsafe {
+                    CoUninitialize();
+                }
+                usable
+            })
+            .expect("spawn probe thread failed")
+            .join()
+            .expect("probe thread panicked");
+        assert!(ok, "IFileOpenDialog COM 管线应可用");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn system_apps_report_installed() {
+        let apps = probe_preset_apps();
+        // 只断言跨桌面/服务器 SKU 都保证存在于 System32 的记事本；
+        // explorer 等在裁剪系统上可能缺失（探测行为=按机器如实报告）。
+        let notepad = apps.iter().find(|app| app.id == "notepad");
+        assert!(
+            notepad.is_some_and(|app| app.installed),
+            "记事本应视为已安装"
+        );
+    }
+
+    /// 不存在的目录必须直接拒绝：否则资源管理器会弹出系统"找不到"对话框，
+    /// 把"日志目录没建好"伪装成用户在系统里的操作失误。
+    #[test]
+    fn open_directory_rejects_missing_directory() {
+        let missing = std::env::temp_dir().join("shengjian-open-directory-missing-probe");
+        let _ = std::fs::remove_dir(&missing);
+        assert!(open_directory(&missing).is_err());
+    }
+
+    /// 真机取证（默认 `#[ignore]`，CI 不跑）：实际调用 ShellExecuteW "open"
+    /// 打开一个临时目录，确认 shell 链路返回成功。会弹出资源管理器窗口。
+    ///
+    /// 运行：`cargo test -p shengjian-windows --lib -- --ignored open_directory_opens_explorer`
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "会真实打开资源管理器窗口，仅在需要取证时手动运行"]
+    fn open_directory_opens_explorer() {
+        let directory = std::env::temp_dir().join("shengjian-open-directory-probe");
+        std::fs::create_dir_all(&directory).expect("创建取证目录失败");
+        open_directory(&directory).expect("ShellExecuteW 打开目录应返回成功");
+    }
+
+    #[test]
+    fn launcher_family_rank_prefers_exe_name_matching_aumid() {
+        let resolved = r"C:\Program Files (x86)\WPS Office\ksolaunch.exe";
+        let aumid = "Kingsoft.Office.WPS";
+
+        // 真正的文档进程：同安装目录的版本子目录里，基名 wps 出现在 AUMID 中 → 优先
+        assert_eq!(
+            launcher_family_rank(
+                r"C:\Program Files (x86)\WPS Office\12.1.0.25225\office6\wps.exe",
+                resolved,
+                aumid
+            ),
+            Some(1)
+        );
+        // 同族的表格进程：同目录之下，但基名与 AUMID 不符 → 可用但不优先
+        assert_eq!(
+            launcher_family_rank(
+                r"C:\Program Files (x86)\WPS Office\12.1.0.25225\office6\et.exe",
+                resolved,
+                aumid
+            ),
+            Some(0)
+        );
+        // 表格 AUMID 下，et.exe 反过来是优先候选
+        assert_eq!(
+            launcher_family_rank(
+                r"C:\Program Files (x86)\WPS Office\12.1.0.25225\office6\et.exe",
+                resolved,
+                "Kingsoft.Office.ET"
+            ),
+            Some(1)
+        );
+        // 不在同一安装目录 → 不相干
+        assert_eq!(
+            launcher_family_rank(r"C:\Other\app.exe", resolved, aumid),
+            None
+        );
+        // 解析路径本身由精确匹配负责，不在这里重复判定
+        assert_eq!(launcher_family_rank(resolved, resolved, aumid), None);
+    }
+
+    #[test]
+    fn launcher_family_rank_normalizes_case_separators_and_prefix() {
+        let resolved = r"C:\Program Files (x86)\WPS Office\ksolaunch.exe";
+        assert_eq!(
+            launcher_family_rank(
+                r"\\?\c:/program files (x86)/wps office/12.1.0.25225/office6/WPS.EXE",
+                resolved,
+                "Kingsoft.Office.WPS"
+            ),
+            Some(1)
+        );
+        // 只差一个字符的相邻目录不能算同族（避免误命中同级产品）
+        assert_eq!(
+            launcher_family_rank(
+                r"C:\Program Files (x86)\WPS Office Backup\wps.exe",
+                resolved,
+                "Kingsoft.Office.WPS"
+            ),
+            None
+        );
+    }
+}
+
+/// 应用身份/应用目录的纯函数测试。
+///
+/// 大部分用例注入 `AppTargetFacts` 合成事实，不依赖本机是否真的装了某个应用；
+/// 只有明确标注 `#[cfg(windows)]` 的用例才走真机探测（解析 PATH/文件系统）。
+#[cfg(test)]
+mod app_target_tests {
+    use super::*;
+    use crate::registered_apps::ScannedRegisteredApp;
+
+    fn preset_facts() -> AppTargetFacts {
+        AppTargetFacts {
+            preset_installed: true,
+            ..Default::default()
+        }
+    }
+
+    fn path_facts(path_exists: bool) -> AppTargetFacts {
+        AppTargetFacts {
+            path_exists,
+            ..Default::default()
+        }
+    }
+
+    fn shortcut_facts(exe_path: &str) -> AppTargetFacts {
+        AppTargetFacts {
+            shortcut: Some(ResolvedShortcut {
+                exe_path: exe_path.to_owned(),
+                arguments: String::new(),
+                working_dir: String::new(),
+            }),
+            path_exists: true,
+            ..Default::default()
+        }
+    }
+
+    fn aumid_facts() -> AppTargetFacts {
+        AppTargetFacts {
+            aumid_installed: true,
+            aumid_executable: Some(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\app\ChatGPT.exe"
+                    .to_owned(),
+            ),
+            aumid_display_name: Some("ChatGPT".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// 预设 id：规范 target 就是 id，显示中文名，便携标记取导出白名单。
+    #[test]
+    fn classifies_preset_id() {
+        let info = classify_app_target("netease_music", &preset_facts());
+        assert_eq!(info.kind, AppTargetKind::Preset);
+        assert_eq!(info.target, "netease_music");
+        assert_eq!(info.display_name.as_deref(), Some("网易云音乐"));
+        assert_eq!(info.executable_name.as_deref(), Some("cloudmusic.exe"));
+        assert!(info.installed && info.launchable && info.matchable && info.portable);
+        assert!(!info.legacy);
+        assert_eq!(info.issue, None);
+    }
+
+    /// 未安装预设：仍能派生命中键（exe 名在表内），但不可启动并给出 issue。
+    #[test]
+    fn uninstalled_preset_is_flagged() {
+        let info = classify_app_target("workbuddy", &AppTargetFacts::default());
+        assert_eq!(info.kind, AppTargetKind::Preset);
+        assert!(!info.installed && !info.launchable);
+        assert!(info.matchable);
+        assert!(!info.portable, "WorkBuddy 不在便携导出白名单");
+        assert_eq!(info.issue, Some(AppTargetIssue::PresetNotInstalled));
+    }
+
+    /// 完整路径/裸名命中预设 exe_names（忽略大小写、接受别名）→ 规范成预设 id；
+    /// 已规范的 id 再描写时不虚报 legacy（幂等）。
+    #[test]
+    fn canonical_target_maps_executable_names_to_preset_ids() {
+        for raw in [
+            r"C:\Users\Example\AppData\Local\Feishu\Feishu.exe",
+            "Feishu.exe",
+            r"D:\Apps\feishu\LARK.EXE",
+        ] {
+            let info = classify_app_target(raw, &preset_facts());
+            assert_eq!(info.kind, AppTargetKind::Preset, "raw={raw}");
+            assert_eq!(info.target, "feishu", "raw={raw}");
+            assert!(
+                info.legacy,
+                "旧值（路径/裸名）与规范 target 不同：raw={raw}"
+            );
+        }
+        let idempotent = classify_app_target("feishu", &preset_facts());
+        assert!(!idempotent.legacy);
+    }
+
+    /// 便携副本（预设探测不到、但路径真实存在）保留路径，避免存成启动不到的预设 id。
+    #[test]
+    fn portable_copy_of_preset_executable_keeps_path() {
+        let raw = r"D:\Portable\Chrome\chrome.exe";
+        let info = classify_app_target(raw, &path_facts(true));
+        assert_eq!(info.kind, AppTargetKind::Path);
+        assert_eq!(info.target, raw);
+        assert!(info.installed && info.launchable && info.matchable);
+        assert!(!info.legacy);
+
+        // 预设探测不到且没有任何真实文件线索时，仍按预设未安装报问题。
+        let unresolved = classify_app_target("chrome.exe", &AppTargetFacts::default());
+        assert_eq!(unresolved.kind, AppTargetKind::Preset);
+        assert_eq!(unresolved.issue, Some(AppTargetIssue::PresetNotInstalled));
+    }
+
+    /// 空串与未知形态：invalid + 对应 issue，不冒充任何可启动目标。
+    #[test]
+    fn empty_and_unknown_targets_are_invalid() {
+        let empty = classify_app_target("   ", &AppTargetFacts::default());
+        assert_eq!(empty.kind, AppTargetKind::Invalid);
+        assert_eq!(empty.target, "");
+        assert_eq!(empty.issue, Some(AppTargetIssue::Empty));
+        assert!(!empty.installed && !empty.launchable && !empty.legacy);
+
+        // 预设的展示名不是合法 target（target 只认 id / 路径 / 裸文件名）。
+        let unknown = classify_app_target("记事本", &AppTargetFacts::default());
+        assert_eq!(unknown.kind, AppTargetKind::Invalid);
+        assert_eq!(unknown.issue, Some(AppTargetIssue::UnknownTarget));
+    }
+
+    /// AUMID：原样保留，能解析出 exe 时派生匹配键（不参与便携导出）。
+    #[test]
+    fn aumid_targets_keep_raw_and_derive_executable_name() {
+        let raw = r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App";
+        let info = classify_app_target(raw, &aumid_facts());
+        assert_eq!(info.kind, AppTargetKind::Aumid);
+        assert_eq!(info.target, raw);
+        assert_eq!(info.display_name.as_deref(), Some("ChatGPT"));
+        assert_eq!(info.executable_name.as_deref(), Some("ChatGPT.exe"));
+        assert!(info.installed && info.launchable && info.matchable);
+        assert!(!info.portable && !info.legacy);
+        assert_eq!(info.issue, None);
+    }
+
+    /// UWP/Store 包解析不出 exe：可启动但不可自动匹配，界面据此提示。
+    #[test]
+    fn aumid_without_executable_is_not_matchable() {
+        let raw = r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        let info = classify_app_target(
+            raw,
+            &AppTargetFacts {
+                aumid_installed: true,
+                ..Default::default()
+            },
+        );
+        assert!(info.installed && info.launchable);
+        assert!(!info.matchable);
+        assert_eq!(info.executable_name, None);
+        assert_eq!(info.issue, Some(AppTargetIssue::NoExecutableName));
+    }
+
+    /// 不存在的 AUMID：未安装、不可启动，保留原串供用户修复。
+    #[test]
+    fn missing_aumid_is_not_installed() {
+        let raw = r"shell:AppsFolder\Shengjian.Missing_0000!App";
+        let info = classify_app_target(raw, &AppTargetFacts::default());
+        assert_eq!(info.kind, AppTargetKind::Aumid);
+        assert_eq!(info.target, raw);
+        assert!(!info.installed && !info.launchable);
+        assert_eq!(info.issue, Some(AppTargetIssue::AumidNotInstalled));
+    }
+
+    /// exe 路径：原样保留，可启动且可自动匹配。
+    #[test]
+    fn executable_paths_are_kept_and_matchable() {
+        let raw = r"D:\Apps\Tool\Tool.exe";
+        let info = classify_app_target(raw, &path_facts(true));
+        assert_eq!(info.kind, AppTargetKind::Path);
+        assert_eq!(info.target, raw);
+        assert_eq!(info.display_name.as_deref(), Some("Tool"));
+        assert_eq!(info.executable_name.as_deref(), Some("Tool.exe"));
+        assert!(info.installed && info.launchable && info.matchable);
+        assert!(!info.legacy);
+        assert_eq!(info.issue, None);
+    }
+
+    /// 路径不存在：标 path_missing（旧数据里的便携应用换机后常见）。
+    #[test]
+    fn missing_path_is_flagged() {
+        let info = classify_app_target(r"D:\Apps\Missing\Tool.exe", &path_facts(false));
+        assert_eq!(info.kind, AppTargetKind::Path);
+        assert!(!info.installed && !info.launchable);
+        assert_eq!(info.issue, Some(AppTargetIssue::PathMissing));
+    }
+
+    /// 非 exe 脚本（.bat 等）：允许启动但不可自动匹配。
+    #[test]
+    fn non_executable_path_is_launch_only() {
+        let raw = r"D:\Scripts\run.bat";
+        let info = classify_app_target(raw, &path_facts(true));
+        assert_eq!(info.kind, AppTargetKind::Path);
+        assert!(info.installed && info.launchable);
+        assert!(!info.matchable);
+        assert_eq!(info.executable_name, None);
+        assert_eq!(info.issue, Some(AppTargetIssue::NonExecutableTarget));
+        assert!(!info.legacy);
+    }
+
+    /// `.lnk` 解析成功：规范成解析出的 exe 绝对路径，旧值可一键修复。
+    #[test]
+    fn resolvable_lnk_canonicalizes_to_executable_path() {
+        let raw = r"D:\Apps\Tool.lnk";
+        let info = classify_app_target(raw, &shortcut_facts(r"D:\Apps\Tool\Tool.exe"));
+        assert_eq!(info.kind, AppTargetKind::Path);
+        assert_eq!(info.target, r"D:\Apps\Tool\Tool.exe");
+        assert_eq!(info.executable_name.as_deref(), Some("Tool.exe"));
+        assert!(info.installed && info.launchable && info.matchable);
+        assert!(info.legacy, "lnk 与规范 target 不同");
+        assert_eq!(info.issue, None);
+    }
+
+    /// `.lnk` 解析失败：保留 lnk 并报 lnk_unresolved，不静默当成可启动。
+    #[test]
+    fn unresolved_lnk_is_kept_with_issue() {
+        let raw = r"D:\Apps\Broken.lnk";
+        let info = classify_app_target(raw, &AppTargetFacts::default());
+        assert_eq!(info.kind, AppTargetKind::Path);
+        assert_eq!(info.target, raw);
+        assert!(!info.installed && !info.launchable && !info.matchable);
+        assert_eq!(info.issue, Some(AppTargetIssue::LnkUnresolved));
+    }
+
+    /// 裸名可解析：规范成真实路径并标 legacy（旧数据升级入口）。
+    #[test]
+    fn resolvable_bare_name_canonicalizes_to_real_path() {
+        let facts = AppTargetFacts {
+            bare_path: Some(r"C:\Windows\System32\cmd.exe".to_owned()),
+            ..Default::default()
+        };
+        let info = classify_app_target("cmd.exe", &facts);
+        assert_eq!(info.kind, AppTargetKind::LegacyName);
+        assert_eq!(info.target, r"C:\Windows\System32\cmd.exe");
+        assert!(info.legacy);
+        assert!(info.installed && info.launchable && info.matchable);
+        assert_eq!(info.executable_name.as_deref(), Some("cmd.exe"));
+        assert_eq!(info.issue, None);
+    }
+
+    /// 裸名解析不到：保留原样 + issue；exe 形态仍可作为匹配键（兼容旧数据）。
+    #[test]
+    fn unresolved_bare_name_stays_legacy_with_match_key() {
+        let info = classify_app_target("definitely-not-installed.exe", &AppTargetFacts::default());
+        assert_eq!(info.kind, AppTargetKind::LegacyName);
+        assert_eq!(info.target, "definitely-not-installed.exe");
+        assert!(!info.installed && !info.launchable);
+        assert!(info.matchable);
+        assert_eq!(
+            info.executable_name.as_deref(),
+            Some("definitely-not-installed.exe")
+        );
+        assert_eq!(info.issue, Some(AppTargetIssue::BareNameUnresolved));
+        assert!(!info.legacy, "没有更好的规范形态时不虚报旧值");
+    }
+
+    /// 非 exe 裸名：不可匹配，issue 仍优先报解析失败。
+    #[test]
+    fn unresolved_non_executable_bare_name_is_not_matchable() {
+        let info = classify_app_target("run.bat", &AppTargetFacts::default());
+        assert_eq!(info.kind, AppTargetKind::LegacyName);
+        assert!(!info.matchable);
+        assert_eq!(info.executable_name, None);
+        assert_eq!(info.issue, Some(AppTargetIssue::BareNameUnresolved));
+    }
+
+    /// 便携标记只认导出白名单（domain 提供的只读 helper）。
+    #[test]
+    fn preset_portable_flag_follows_export_whitelist() {
+        assert!(shengjian_domain::portable_macros::preset_is_portable(
+            "netease_music"
+        ));
+        assert!(!shengjian_domain::portable_macros::preset_is_portable(
+            "workbuddy"
+        ));
+        assert!(!shengjian_domain::portable_macros::preset_is_portable(
+            "chatgpt"
+        ));
+        assert!(classify_app_target("netease_music", &preset_facts()).portable);
+        assert!(!classify_app_target("workbuddy", &preset_facts()).portable);
+    }
+
+    /// 前端契约：字段名与 token 必须与 TS 侧一一对应。
+    #[test]
+    fn app_target_info_serializes_with_frontend_contract() {
+        let info = classify_app_target("netease_music", &preset_facts());
+        let value = serde_json::to_value(&info).expect("serialize app target");
+        assert_eq!(value["input"], "netease_music");
+        assert_eq!(value["target"], "netease_music");
+        assert_eq!(value["kind"], "preset");
+        assert_eq!(value["displayName"], "网易云音乐");
+        assert_eq!(value["executableName"], "cloudmusic.exe");
+        assert_eq!(value["installed"], true);
+        assert_eq!(value["portable"], true);
+        assert_eq!(value["legacy"], false);
+        assert_eq!(value["issue"], serde_json::Value::Null);
+
+        let invalid = classify_app_target("not-a-known-app-id", &AppTargetFacts::default());
+        let value = serde_json::to_value(&invalid).expect("serialize invalid target");
+        assert_eq!(value["kind"], "invalid");
+        assert_eq!(value["issue"], "unknown_target");
+
+        let legacy =
+            classify_app_target("definitely-not-installed.exe", &AppTargetFacts::default());
+        let value = serde_json::to_value(&legacy).expect("serialize legacy target");
+        assert_eq!(value["kind"], "legacyName");
+        assert_eq!(value["issue"], "bare_name_unresolved");
+    }
+
+    /// 匹配键：预设取 exe_names 首名，路径取 basename，非 exe/无效返回 None。
+    #[test]
+    fn app_match_key_derives_executable_name() {
+        assert_eq!(
+            app_match_key("netease_music").as_deref(),
+            Some("cloudmusic.exe")
+        );
+        assert_eq!(
+            app_match_key(r"D:\Apps\Tool\Tool.exe").as_deref(),
+            Some("Tool.exe")
+        );
+        assert_eq!(app_match_key(r"D:\Scripts\run.bat"), None);
+        assert_eq!(app_match_key(""), None);
+        assert_eq!(app_match_key("not-a-known-app-id"), None);
+    }
+
+    /// 公开入口：preset id 描述、空值规范化、批量描述保持输入顺序。
+    #[test]
+    fn describe_and_canonicalize_public_entry_points() {
+        let info = describe_app_target("netease_music");
+        assert_eq!(info.kind, AppTargetKind::Preset);
+        assert_eq!(info.target, "netease_music");
+        assert_eq!(info.display_name.as_deref(), Some("网易云音乐"));
+        assert_eq!(info.executable_name.as_deref(), Some("cloudmusic.exe"));
+        assert!(info.matchable && info.portable && !info.legacy);
+
+        let empty = canonical_app_target("   ");
+        assert_eq!(empty.kind, AppTargetKind::Invalid);
+        assert_eq!(empty.target, "");
+        assert_eq!(empty.issue, Some(AppTargetIssue::Empty));
+
+        let targets = vec![
+            "netease_music".to_owned(),
+            String::new(),
+            "not-a-known-app-id".to_owned(),
+        ];
+        let infos = describe_app_targets(&targets);
+        assert_eq!(infos.len(), 3);
+        assert_eq!(infos[0].kind, AppTargetKind::Preset);
+        assert_eq!(infos[1].issue, Some(AppTargetIssue::Empty));
+        assert_eq!(infos[2].issue, Some(AppTargetIssue::UnknownTarget));
+    }
+
+    /// 真机口径：PATH 里的命令能解析成真实路径；不存在的路径报 path_missing。
+    #[cfg(windows)]
+    #[test]
+    fn windows_describe_resolves_path_command_and_missing_path() {
+        let cmd = describe_app_target("cmd.exe");
+        assert_eq!(cmd.kind, AppTargetKind::LegacyName);
+        assert!(cmd.legacy && cmd.installed && cmd.launchable && cmd.matchable);
+        assert!(
+            cmd.target.to_ascii_lowercase().ends_with("\\cmd.exe"),
+            "应解析成 System32 下的真实路径，实际：{}",
+            cmd.target
+        );
+
+        let missing = describe_app_target(r"C:\Shengjian\DefinitelyMissing\App.exe");
+        assert_eq!(missing.kind, AppTargetKind::Path);
+        assert!(!missing.installed);
+        assert_eq!(missing.issue, Some(AppTargetIssue::PathMissing));
+    }
+
+    fn scanned_entry(
+        name: &str,
+        app_user_model_id: &str,
+        executable_path: Option<&str>,
+    ) -> ScannedRegisteredApp {
+        ScannedRegisteredApp {
+            name: name.to_owned(),
+            app_user_model_id: app_user_model_id.to_owned(),
+            executable_path: executable_path.map(str::to_owned),
+        }
+    }
+
+    fn empty_result(scanned: bool, scan_error: Option<&str>) -> LaunchableAppsResult {
+        LaunchableAppsResult {
+            apps: Vec::new(),
+            scanned,
+            scan_error: scan_error.map(str::to_owned),
+        }
+    }
+
+    /// 合并：预设顺序在前；exe 名/AUMID 命中已列出预设的条目归并掉；
+    /// 未列入默认预设的应用（计算器）仍要出现；同 AUMID 去重。
+    #[test]
+    fn merge_keeps_presets_first_and_folds_covered_entries() {
+        let presets = vec![
+            preset_launchable_app(&preset_app("netease_music").expect("netease_music")),
+            preset_launchable_app(&preset_app("chatgpt").expect("chatgpt")),
+        ];
+        let scanned = vec![
+            // exe 名命中已列出的网易云音乐预设 → 归并掉。
+            scanned_entry(
+                "网易云音乐",
+                "Netease.CloudMusic_123!App",
+                Some(r"D:\Apps\Netease\cloudmusic.exe"),
+            ),
+            // AUMID 命中已列出的 ChatGPT 预设 → 归并掉（即使解析不出 exe）。
+            scanned_entry("ChatGPT", "OpenAI.Codex_2p2nqsd0c76g0!App", None),
+            // 计算器不在可见预设列表里 → 作为普通 AppsFolder 条目保留。
+            scanned_entry(
+                "计算器",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                None,
+            ),
+            // 同 AUMID 的重复项 → 去重。
+            scanned_entry(
+                "计算器副本",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                None,
+            ),
+            // 桌面程序解析出 exe → 存路径、来源 StartMenu。
+            scanned_entry(
+                "Vokie",
+                "Shengjian.Vokie_123!App",
+                Some(r"D:\Apps\Vokie\Vokie.exe"),
+            ),
+        ];
+        let apps = merge_launchable_apps(presets, scanned);
+        let ids: Vec<&str> = apps.iter().map(|app| app.app_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "netease_music",
+                "chatgpt",
+                "Shengjian.Vokie_123!App",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ]
+        );
+        assert_eq!(apps[0].source, LaunchableAppSource::Preset);
+        assert_eq!(apps[1].source, LaunchableAppSource::Preset);
+        // Vokie：解析出 exe → 路径目标、可自动匹配。
+        assert_eq!(apps[2].kind, AppTargetKind::Path);
+        assert_eq!(apps[2].source, LaunchableAppSource::StartMenu);
+        assert_eq!(apps[2].target, r"D:\Apps\Vokie\Vokie.exe");
+        assert_eq!(apps[2].executable_name.as_deref(), Some("Vokie.exe"));
+        assert!(apps[2].matchable);
+        // 计算器：无 exe 名 → AUMID 目标、不可自动匹配。
+        assert_eq!(apps[3].kind, AppTargetKind::Aumid);
+        assert_eq!(apps[3].source, LaunchableAppSource::AppsFolder);
+        assert_eq!(
+            apps[3].target,
+            r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        );
+        assert!(!apps[3].matchable);
+        assert_eq!(apps[3].executable_name, None);
+    }
+
+    /// 同 exe 路径（大小写不同）只保留第一条，避免重复条目。
+    #[test]
+    fn merge_dedupes_scanned_entries_by_executable_path() {
+        let scanned = vec![
+            scanned_entry(
+                "Alpha",
+                "Vendor.Alpha_111!App",
+                Some(r"C:\Apps\Shared\app.exe"),
+            ),
+            scanned_entry(
+                "Alpha Copy",
+                "Vendor.Alpha_222!App",
+                Some(r"C:\Apps\Shared\APP.EXE"),
+            ),
+        ];
+        let apps = merge_launchable_apps(Vec::new(), scanned);
+        assert_eq!(apps.len(), 1, "同 exe 路径只保留第一条");
+        assert_eq!(apps[0].display_name, "Alpha");
+    }
+
+    /// 预设未列出（未安装/不在默认列表）时，同名 exe 的扫描条目仍要出现。
+    #[test]
+    fn merge_does_not_fold_into_unlisted_presets() {
+        let scanned = vec![scanned_entry(
+            "Chrome",
+            "Google.Chrome_555!App",
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        )];
+        let apps = merge_launchable_apps(Vec::new(), scanned);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(
+            apps[0].target,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        );
+    }
+
+    /// 扫描结果按显示名排序（预设之后的部分）。
+    #[test]
+    fn merge_sorts_scanned_entries_by_display_name() {
+        let scanned = vec![
+            scanned_entry(
+                "Zeta",
+                "Vendor.Zeta_333!App",
+                Some(r"C:\Apps\Zeta\zeta.exe"),
+            ),
+            scanned_entry(
+                "alpha",
+                "Vendor.Alpha_444!App",
+                Some(r"C:\Apps\Alpha\alpha.exe"),
+            ),
+        ];
+        let apps = merge_launchable_apps(Vec::new(), scanned);
+        let names: Vec<&str> = apps.iter().map(|app| app.display_name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "Zeta"]);
+    }
+
+    /// 目录条目与结果的序列化契约（字段名/token 与前端一致）。
+    #[test]
+    fn launchable_app_result_serializes_with_frontend_contract() {
+        let result = LaunchableAppsResult {
+            apps: vec![preset_launchable_app(
+                &preset_app("netease_music").expect("netease_music"),
+            )],
+            scanned: false,
+            scan_error: Some("app_scan_timeout".to_owned()),
+        };
+        let value = serde_json::to_value(&result).expect("serialize launchable apps");
+        assert_eq!(value["scanned"], false);
+        assert_eq!(value["scanError"], "app_scan_timeout");
+        assert_eq!(value["apps"][0]["appId"], "netease_music");
+        assert_eq!(value["apps"][0]["displayName"], "网易云音乐");
+        assert_eq!(value["apps"][0]["target"], "netease_music");
+        assert_eq!(value["apps"][0]["executableName"], "cloudmusic.exe");
+        assert_eq!(value["apps"][0]["kind"], "preset");
+        assert_eq!(value["apps"][0]["source"], "preset");
+        assert_eq!(value["apps"][0]["installed"], true);
+        assert_eq!(value["apps"][0]["portable"], true);
+        assert_eq!(value["apps"][0]["matchable"], true);
+    }
+
+    /// 预设目录顺序 = 配置可见顺序（界面顺序定稿）。
+    #[test]
+    fn launchable_presets_keep_default_order_and_mark_portable() {
+        let visible = shengjian_domain::app_catalog::visible_apps();
+        let apps: Vec<LaunchableApp> = visible.iter().map(preset_launchable_app).collect();
+        let ids: Vec<&str> = apps.iter().map(|app| app.app_id.as_str()).collect();
+        let expected: Vec<&str> = visible.iter().map(|app| app.id.as_str()).collect();
+        assert_eq!(ids, expected);
+        for app in &apps {
+            assert_eq!(app.source, LaunchableAppSource::Preset);
+            assert!(app.installed && app.matchable);
+        }
+        assert!(apps.iter().any(|app| app.portable));
+        assert!(apps.iter().any(|app| !app.portable));
+    }
+
+    /// 60s 缓存：TTL 内命中不重扫、refresh 强制重扫、过期后重扫。
+    #[test]
+    fn launchable_cache_hits_within_ttl_and_rescans_after_expiry() {
+        let cache = std::sync::Mutex::new(None);
+        let start = std::time::Instant::now();
+        let mut scans = 0;
+
+        let first = list_launchable_apps_with_cache(&cache, false, start, || {
+            scans += 1;
+            empty_result(true, None)
+        });
+        assert!(first.scanned);
+        assert_eq!(scans, 1);
+
+        let second = list_launchable_apps_with_cache(&cache, false, start, || {
+            scans += 1;
+            empty_result(true, None)
+        });
+        assert_eq!(second, first);
+        assert_eq!(scans, 1, "TTL 内命中缓存，不应重新扫描");
+
+        let refreshed = list_launchable_apps_with_cache(&cache, true, start, || {
+            scans += 1;
+            empty_result(true, None)
+        });
+        assert!(refreshed.scanned);
+        assert_eq!(scans, 2, "refresh=true 必须强制重扫");
+
+        let expired_at = start + LAUNCHABLE_APPS_TTL + std::time::Duration::from_secs(1);
+        let expired = list_launchable_apps_with_cache(&cache, false, expired_at, || {
+            scans += 1;
+            empty_result(true, None)
+        });
+        assert!(expired.scanned);
+        assert_eq!(scans, 3, "超过 TTL 必须自然过期重扫");
+    }
+
+    /// 扫描失败不写缓存：界面点"重试"要能真的重扫。
+    #[test]
+    fn launchable_cache_does_not_store_failed_scans() {
+        let cache = std::sync::Mutex::new(None);
+        let start = std::time::Instant::now();
+        let mut scans = 0;
+
+        let failed = list_launchable_apps_with_cache(&cache, false, start, || {
+            scans += 1;
+            empty_result(false, Some("app_scan_failed"))
+        });
+        assert!(!failed.scanned);
+        assert_eq!(failed.scan_error.as_deref(), Some("app_scan_failed"));
+        assert_eq!(scans, 1);
+
+        let retry = list_launchable_apps_with_cache(&cache, false, start, || {
+            scans += 1;
+            empty_result(true, None)
+        });
+        assert!(retry.scanned);
+        assert_eq!(scans, 2);
+    }
+
+    /// 真机口径：目录始终包含恒已安装的遥控器自身，扫描失败降级为预设 + 稳定 token。
+    #[cfg(windows)]
+    #[test]
+    fn list_launchable_apps_includes_installed_presets_and_caches() {
+        let result = list_launchable_apps(true);
+        assert_eq!(
+            result.apps.first().map(|app| app.app_id.as_str()),
+            Some("shengjian"),
+            "遥控器自身恒已安装且按定稿顺序排首位"
+        );
+        assert!(result.apps[0].installed);
+        assert!(result.apps[0].portable);
+        if !result.scanned {
+            assert!(matches!(
+                result.scan_error.as_deref(),
+                Some("app_scan_failed" | "app_scan_busy" | "app_scan_timeout" | "unsupported")
+            ));
+        }
+        // 60s 内第二次调用命中缓存，结果一致。
+        let cached = list_launchable_apps(false);
+        assert_eq!(cached.apps, result.apps);
+        assert_eq!(cached.scanned, result.scanned);
+    }
+}
