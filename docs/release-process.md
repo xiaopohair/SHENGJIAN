@@ -23,8 +23,8 @@ cd apps/shengjian-desktop
 pnpm tauri build
 
 cd ../..
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -Version 0.9.7
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -Version 0.9.7
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -Version 0.9.8
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -Version 0.9.8
 ```
 
 安装包先由 Tauri 按 `productName` 产出 `声键_<version>_x64-setup.exe`，再由
@@ -35,7 +35,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -
 
 产物：
 
-- `release/0.9.7/manifest.json`
+- `release/0.9.8/manifest.json`
 - 安装包位于 Tauri `target` 目录，不复制进仓库
 
 > 本地 `prepare-release.ps1` **只写 `manifest.json`**，不写 `SHA256SUMS`。
@@ -81,7 +81,7 @@ pnpm build:portable
 
 ```powershell
 Get-AuthenticodeSignature "apps/shengjian-desktop/src-tauri/target/release/shengjian-desktop.exe"
-Get-AuthenticodeSignature "apps/shengjian-desktop/src-tauri/target/release/bundle/nsis/shengjian_0.9.7_x64-setup.exe"
+Get-AuthenticodeSignature "apps/shengjian-desktop/src-tauri/target/release/bundle/nsis/shengjian_0.9.8_x64-setup.exe"
 ```
 
 ## GitHub 仓库
@@ -91,7 +91,7 @@ Get-AuthenticodeSignature "apps/shengjian-desktop/src-tauri/target/release/bundl
 ```powershell
 git remote add origin https://github.com/xiaopohair/SHENGJIAN.git
 git push -u origin main
-git push origin v0.9.7
+git push origin v0.9.8
 ```
 
 也可以使用 SSH：`git@github.com:xiaopohair/SHENGJIAN.git`。
@@ -167,8 +167,8 @@ CI 会重新生成同名文件并上传，所以仓库版本与线上资产可�
 推荐由 tag 触发 `.github/workflows/release.yml`：
 
 ```powershell
-git tag v0.9.7
-git push origin v0.9.7
+git tag v0.9.8
+git push origin v0.9.8
 ```
 
 workflow 会：
@@ -184,10 +184,10 @@ workflow 会：
 
 也可手工上传 Release 资产：
 
-- `shengjian_0.9.7_x64-setup.exe`
-- `shengjian_0.9.7_x64-portable.zip`
-- `release/0.9.7/manifest.json`
-- `release/0.9.7/portable-manifest.json`
+- `shengjian_0.9.8_x64-setup.exe`
+- `shengjian_0.9.8_x64-portable.zip`
+- `release/0.9.8/manifest.json`
+- `release/0.9.8/portable-manifest.json`
 - `SHA256SUMS`（手工发布时需要自己生成，本地脚本不产此文件）
 - `LICENSE`
 - `ATTRIBUTION.md`

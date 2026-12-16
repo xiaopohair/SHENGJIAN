@@ -24,15 +24,15 @@ Brand positioning, slogan, logo, and visual guidelines: [brand/BRAND.md](brand/B
 
 ## Current status
 
-- Version: `0.9.7` (0.9.7 fixes the button test executing profile actions; 0.9.6 adds in-app auto-update; 0.9.4 added the Google Chromecast TV Remote; 0.9.5 fixes the global voice regression introduced in 0.9.4 — the helper agent swallowed every 3-byte I/O)
+- Version: `0.9.8`
 - Supported devices: RC003 (Xiaomi Bluetooth Voice Remote 2 Pro), RC001 (Xiaomi Bluetooth Voice Remote 2), ARN9 (Xiaomi Bluetooth Voice Remote), **Google Chromecast TV Remote** (model `CHROMECAST`, 14 keys); Windows x64
-- GitHub Release 0.9.7: <https://github.com/xiaopohair/SHENGJIAN/releases/tag/v0.9.7> (CI-built, unsigned); installer `shengjian_0.9.7_x64-setup.exe`, portable `shengjian_0.9.7_x64-portable.zip`; verify with the `SHA256SUMS` asset in the release
+- GitHub Release: <https://github.com/xiaopohair/SHENGJIAN/releases/latest> (CI-built, unsigned); installer `shengjian_<version>_x64-setup.exe`, portable `shengjian_<version>_x64-portable.zip`; verify with the `SHA256SUMS` asset in the release
 - Code signing: integrated with **SignPath Foundation** free open-source signing (built into the release workflow; enables automatically once configured); see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [docs/signing.md](docs/signing.md)
 - Verified on physical devices: RC003 (connection, voice, button gestures, automatic profile switching, Run macro, enhanced Back-key capture); ARN9 (connection, ATVV voice link, navigation keys, volume/Back capture); RC001 (GATT identity, 12-key layout incl. TV, two live voice sessions, TV key opens the common-phrases panel); Chromecast (connection, all 14 keys mapped and injected, ATVV voice at 16 kHz, mute / volume / Enter, pairing guide and profile-page hotspots)
 - Local release manifest: `release/<version>/manifest.json` (produced by a local build; the release asset is authoritative)
 - Release notes: see [GitHub Releases](https://github.com/xiaopohair/SHENGJIAN/releases); per-version change summaries are in [CHANGELOG.md](CHANGELOG.md)
 - GitHub repository: <https://github.com/xiaopohair/SHENGJIAN>; releases are produced by the Release workflow triggered by `v*` tags
-- Auto-update (introduced in 0.9.6): the installed build checks GitHub Releases automatically, downloads the installer in the background, verifies its SHA-256, and installs after the user confirms a restart; portable and development builds still update manually. Versions up to 0.9.5 have no updater, so 0.9.6 must still be installed manually once
+- Auto-update: the installed build checks GitHub Releases automatically, downloads the installer in the background, verifies its SHA-256, and installs after the user confirms a restart; portable and development builds still update manually
 
 ## Device support
 
@@ -78,7 +78,7 @@ Brand positioning, slogan, logo, and visual guidelines: [brand/BRAND.md](brand/B
 - `shengjian-windows-adapter`: translates the Windows platform into core ports
 - `shengjian-testkit`: fake platform and integration tests
 - `apps/shengjian-windows-host`: headless scan/run/migrate
-- `helper/hid-host`: elevated helper in its own workspace (enhanced capture, key reading and forwarding, virtual keyboard, driver management; renamed from `rc003-helper` in 0.9.3)
+- `helper/hid-host`: elevated helper in its own workspace (enhanced capture, key reading and forwarding, virtual keyboard, driver management)
 
 ## Project structure
 
@@ -144,7 +144,7 @@ pnpm build:installer
 
 `pnpm build:installer` builds the elevated helper first, then runs `tauri build`, then normalizes the filename. Tauri first produces `声键_<version>_x64-setup.exe` from `productName`; `scripts/normalize-installer-name.ps1` then renames it to the ASCII lowercase release filename:
 
-`apps/shengjian-desktop/src-tauri/target/release/bundle/nsis/shengjian_0.9.7_x64-setup.exe`
+`apps/shengjian-desktop/src-tauri/target/release/bundle/nsis/shengjian_<version>_x64-setup.exe`
 
 Building the helper first matters: the installer copies `helper/hid-host/target/release/shengjian-helper.exe`, so skipping that step silently ships a stale helper.
 
@@ -200,11 +200,11 @@ Details: [docs/hid-host-setup.md](docs/hid-host-setup.md), [docs/chromecast-remo
 
 ## Verification
 
-- Root workspace: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo test --workspace` pass (**789 passed**); `cargo clippy --workspace --all-targets` reports 0 errors
+- Root workspace: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo test --workspace` pass (**778 passed**); `cargo clippy --workspace --all-targets` reports 0 errors
 - Desktop Rust: `cargo fmt -- --check`, `cargo test` pass (**28 passed, 2 ignored**; the two ignored tests are network smoke tests against GitHub Releases)
 - Desktop frontend: `pnpm lint`, `pnpm format:check`, `pnpm exec vitest run` (**254 passed**), `pnpm build`, `pnpm config:check` pass
-- Local build: the installer is produced from `productName` and normalized by `scripts/normalize-installer-name.ps1`; this release was built by CI (`shengjian_0.9.7_x64-setup.exe`), and the `prepare-release.ps1` / `verify-release.ps1` flow is unchanged
-- Auto-update: release manifest fetch, ~13 MB installer download, and SHA-256 verification are tested; on 2026-11-19 the published assets were used for a 0.9.5 → 0.9.6 overwrite install, then 0.9.6 was updated to 0.9.7 in-app (check, download, verify, confirm, restart), and the relaunched app reported 0.9.7
+- Local build: the installer is produced from `productName` and normalized by `scripts/normalize-installer-name.ps1`; release packages are built by CI (`shengjian_<version>_x64-setup.exe`)
+- Auto-update: release manifest fetch, installer download, and SHA-256 verification are tested (check, download, verify, confirm, restart)
 - Physical install / launch / uninstall: install directory, shortcuts, uninstall entry, and version cleanup are correct; user data `%LOCALAPPDATA%\Shengjian` is preserved
 - Installer wizard: welcome sidebar, header brand image, Chinese UI, and the “声键 安装” title are correct
 - Portable build: extracted to a path with spaces and Chinese characters and launched correctly; the splash window appeared and closed once the main window was ready
@@ -229,20 +229,20 @@ Details: [docs/hid-host-setup.md](docs/hid-host-setup.md), [docs/chromecast-remo
 ## Local release
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -Version 0.9.7
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -Version 0.9.7
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -Version <version>
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -Version <version>
 ```
 
 Both scripts read `productName` from `src-tauri/tauri.conf.json` and then assemble the installer path, so renaming the brand does not require script changes.
 `prepare-release.ps1` writes `release/<version>/manifest.json` (`version` / `file` / `sizeBytes` / `sha256` /
 `builtAtUtc` / `signed`); `verify-release.ps1` checks the local installer against it.
 
-GitHub Release 0.9.7 (CI build):
+GitHub Release (CI build):
 
 ```text
-version=0.9.7
-installer=shengjian_0.9.7_x64-setup.exe
-portable=shengjian_0.9.7_x64-portable.zip
+version=<version>
+installer=shengjian_<version>_x64-setup.exe
+portable=shengjian_<version>_x64-portable.zip
 sha256/size: see the SHA256SUMS and manifest.json assets in the release
 signed=false
 ```
@@ -256,7 +256,7 @@ in the repository records only the local build. See [docs/release-process.md](do
 Route: **public repository, x64, in-app auto-update for the installed build, manual download for portable**; free open-source signing via SignPath Foundation.
 
 - `.github/workflows/release.yml`: builds and releases on `v*` tags; signs automatically after SignPath variables/secrets are configured
-- Release title is "声键 &lt;version&gt;"; Tauri first produces `声键_<version>_x64-setup.exe` per `productName`, and the workflow then calls `scripts/normalize-installer-name.ps1` to normalize it to the release filename `shengjian_<version>_x64-setup.exe`
+- Release title is the version number only (no product name); Tauri first produces `声键_<version>_x64-setup.exe` per `productName`, and the workflow then calls `scripts/normalize-installer-name.ps1` to normalize it to the release filename `shengjian_<version>_x64-setup.exe`
 - Release notes body comes from `docs/release-notes-<version>.md` (`body_path`), so a tagged version needs that file
 - Portable: after signing, `scripts/build-portable.ps1 -SkipBuild` assembles `shengjian_<version>_x64-portable.zip` and publishes it with the installer
 - Signing docs: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md), [docs/signing.md](docs/signing.md)
@@ -266,14 +266,13 @@ Route: **public repository, x64, in-app auto-update for the installed build, man
 - Security: [SECURITY.md](SECURITY.md)
 - Release process: [docs/release-process.md](docs/release-process.md)
 
-The repository has been pushed to <https://github.com/xiaopohair/SHENGJIAN>; releases: <https://github.com/xiaopohair/SHENGJIAN/releases> (`v0.9.7` is the latest published).
+Repository: <https://github.com/xiaopohair/SHENGJIAN>; releases: <https://github.com/xiaopohair/SHENGJIAN/releases>.
 
 ## Known limitations
 
 - Windows x64 only; no ARM64 package
 - Current releases are unsigned; CI can sign them once SignPath is configured
 - Auto-update covers the NSIS-installed build only; portable and development builds update manually. Updates are verified with the release manifest's SHA-256 and do not use a second update-signing key (see [docs/release-process.md](docs/release-process.md))
-- Versions up to 0.9.5 have no updater; 0.9.6 must still be installed manually once
 - First helper installation requires UAC
 - The common-phrases overlay only selects and inserts: phrases and their order are edited on the Settings page, not inside the panel; it is an in-app overlay that never takes focus, so it does not replace the system IME candidate window
 - The Chromecast remote's keys depend on the privileged helper (its reports never reach the OS Raw Input layer); without the helper only voice works
