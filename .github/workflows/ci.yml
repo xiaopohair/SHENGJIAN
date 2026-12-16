@@ -18,11 +18,12 @@ jobs:
         run: cargo check --workspace
       - name: Test
         run: cargo test --workspace
+      - name: Helper format
+        working-directory: helper/hid-host
+        run: cargo fmt -- --check
       - name: Helper test
         working-directory: helper/hid-host
-        run: |
-          cargo fmt -- --check
-          cargo test
+        run: cargo test
 
   desktop:
     runs-on: windows-latest

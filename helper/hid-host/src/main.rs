@@ -1495,8 +1495,7 @@ mod imp {
                         }
                     };
                     let is_rc003 = device_is_rc003(enumerator.as_str(), device.as_str());
-                    let is_chromecast =
-                        device_is_chromecast(enumerator.as_str(), device.as_str());
+                    let is_chromecast = device_is_chromecast(enumerator.as_str(), device.as_str());
                     scan.entries.push(HostEntry {
                         pid,
                         enumerator: enumerator.clone(),
@@ -2083,7 +2082,11 @@ mod imp {
                         "auto" => Hardware::Auto,
                         "rc003" => Hardware::Rc003,
                         "chromecast" => Hardware::Chromecast,
-                        other => return Err(format!("--hardware 取值 {other:?} 无效（rc003 / chromecast）")),
+                        other => {
+                            return Err(format!(
+                                "--hardware 取值 {other:?} 无效（rc003 / chromecast）"
+                            ))
+                        }
                     };
                 }
                 "--follow-app" => args.follow_app = true,
@@ -5226,11 +5229,8 @@ Raw Input 与键盘钩子同样拿不到它们（那正是 kbdhid 丢弃的直�
                     }
                     BridgeOutbound::Consumer(usage) => {
                         if let Some(stream) = conn.as_mut() {
-                            if bridge_write_line(
-                                stream,
-                                &format!("C {} {:x}", now_ms(), usage),
-                            )
-                            .is_err()
+                            if bridge_write_line(stream, &format!("C {} {:x}", now_ms(), usage))
+                                .is_err()
                             {
                                 conn = None;
                             }
@@ -6237,10 +6237,7 @@ Raw Input 与键盘钩子同样拿不到它们（那正是 kbdhid 丢弃的直�
                 let usage = extract_num(line, "usage")
                     .and_then(|value| u16::try_from(value).ok())
                     .unwrap_or(0);
-                logger.kv(
-                    "[CONSUMER]",
-                    &[("usage", format!("0x{usage:04X}"))],
-                );
+                logger.kv("[CONSUMER]", &[("usage", format!("0x{usage:04X}"))]);
                 if let Some(bridge) = bridge {
                     bridge.push_consumer(usage);
                 }
